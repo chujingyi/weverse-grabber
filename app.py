@@ -12,6 +12,7 @@ import os
 import sys
 import json
 import time
+import threading
 import hmac
 import hashlib
 import platform
@@ -20,8 +21,9 @@ from datetime import datetime
 
 import requests
 
-from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6 import QtCore, QtGui, QtNetwork, QtWidgets
 
+from release_info import APP_VERSION, UPDATE_FEED_URL, available_update
 from wvs_api import WeverseAPI, ApiError
 
 # ============ 授权配置（与 keygen.py 保持一致，发售前请勿再改！） ============
@@ -300,9 +302,10 @@ class MonitorWorker(QtCore.QThread):
     reserved = QtCore.Signal(dict, str)   # 目标 + 预约号
     reserve_failed = QtCore.Signal(dict, str)
     round_done = QtCore.Signal(int)
+    uncertain = QtCore.Signal(str)
 
     def __init__(self, api, venue_id, booth_id, targets, interval,
-                 auto_reserve, stop_on_first, email="", persons=1):
+                 auto_reserve, stop_on_first, email="", persons=1, one_shot=False):
         super().__init__()
         self.api = api
         self.venue_id = venue_id
@@ -313,24 +316,27 @@ class MonitorWorker(QtCore.QThread):
         self.stop_on_first = stop_on_first
         self.email = email
         self.persons = persons
-        self._running = False
+        self.one_shot = one_shot
+        self.cancelled = threading.Event()
 
     def stop(self):
-        self._running = False
+        self.cancelled.set()
 
     def run(self):
-        self._running = True
+        previously_available = set()
         rnd = 0
         # 按 queue_id 分组，同日期只请求一次
         queue_map = {}
         for t in self.targets:
             queue_map.setdefault(t["queue_id"], []).append(t)
 
-        while self._running:
+        while queue_map and not self.cancelled.is_set():
             rnd += 1
             results = []
             newly = []
             for qid, tlist in queue_map.items():
+                if self.cancelled.is_set():
+                    return
                 try:
                     groups = self.api.get_groups(self.venue_id, self.booth_id, qid)
                     gmap = {g["id"]: g for g in groups}
@@ -338,28 +344,40 @@ class MonitorWorker(QtCore.QThread):
                         g = gmap.get(t["group_id"])
                         ok = bool(g and g.get("reservable"))
                         results.append(dict(t, reservable=ok))
+                        key = (qid, t["group_id"])
                         if ok:
                             newly.append(t)
+                        else:
+                            previously_available.discard(key)
                 except Exception as e:
                     msg = f"查询失败({tlist[0]['date']}): {e}"
                     self.log.emit(msg)
                     for t in tlist:
                         results.append(dict(t, reservable=None, error=str(e)))
 
+            if self.cancelled.is_set():
+                return
             self.states.emit(results)
 
             for t in newly:
-                self.found.emit(dict(t))
+                if self.cancelled.is_set():
+                    return
+                key = (t["queue_id"], t["group_id"])
+                if key not in previously_available:
+                    self.found.emit(dict(t))
+                    previously_available.add(key)
                 if self.auto_reserve:
                     self.log.emit(f"发现空位 {t['date']} {t['time']}，正在下单（{self.persons}人）…")
+                    if self.cancelled.is_set():
+                        return
                     ok, info, code = self.api.reserve(
                         self.venue_id, self.booth_id,
                         t["queue_id"], t["group_id"], self.email or None,
                         applicants_count=self.persons,
                     )
-                    if not ok and code == 401:
+                    if not ok and code == 401 and not self.cancelled.is_set():
                         self.log.emit("登录态过期，自动刷新后重试…")
-                        if self.api.refresh_tokens():
+                        if self.api.refresh_tokens() and not self.cancelled.is_set():
                             ok, info, code = self.api.reserve(
                                 self.venue_id, self.booth_id,
                                 t["queue_id"], t["group_id"], self.email or None,
@@ -368,7 +386,6 @@ class MonitorWorker(QtCore.QThread):
                     if ok:
                         self.reserved.emit(dict(t), str(info))
                         if self.stop_on_first:
-                            self._running = False
                             return
                         else:
                             # 已抢到的目标从监控列表移除
@@ -376,15 +393,17 @@ class MonitorWorker(QtCore.QThread):
                             queue_map = {}
                             for x in self.targets:
                                 queue_map.setdefault(x["queue_id"], []).append(x)
+                    elif code is None or not 400 <= code < 500:
+                        self.uncertain.emit(f"{t['date']} {t['time']}：{info}")
+                        return
                     else:
                         self.reserve_failed.emit(dict(t), str(info))
 
             self.round_done.emit(rnd)
 
-            # 可中断的间隔等待
-            end = time.time() + self.interval
-            while self._running and time.time() < end:
-                time.sleep(0.2)
+            if self.one_shot or not queue_map:
+                return
+            self.cancelled.wait(self.interval)
 
 
 # ============================================================
@@ -1297,6 +1316,12 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.login_valid = False
         self.worker = None
+        self.quitting = False
+        self.monitor_outcome = None
+        self.update_network = QtNetwork.QNetworkAccessManager(self)
+        self.update_reply = None
+        self.update_check_manual = False
+        self.update_download = None
 
         icon = self._make_icon()
         self.setWindowIcon(icon)
@@ -1325,7 +1350,7 @@ class MainWindow(QtWidgets.QMainWindow):
         brand = QtWidgets.QLabel("Weverse")
         brand.setObjectName("Brand")
         sl.addWidget(brand)
-        brand2 = QtWidgets.QLabel("抢号助手 v0.3")
+        brand2 = QtWidgets.QLabel(f"抢号助手 v{APP_VERSION}")
         brand2.setObjectName("Brand2")
         sl.addWidget(brand2)
         sl.addSpacing(14)
@@ -1339,6 +1364,10 @@ class MainWindow(QtWidgets.QMainWindow):
             sl.addWidget(b)
             self.nav_btns.append(b)
         sl.addStretch(1)
+        update_button = QtWidgets.QPushButton("检查更新")
+        update_button.setObjectName("NavBtn")
+        update_button.clicked.connect(lambda: self.check_for_update())
+        sl.addWidget(update_button)
         self.lab_nav_status = QtWidgets.QLabel()
         self.lab_nav_status.setObjectName("Hint")
         sl.addWidget(self.lab_nav_status)
@@ -1401,6 +1430,157 @@ class MainWindow(QtWidgets.QMainWindow):
         self.showNormal()
         self.raise_()
 
+    def check_for_update(self, manual=True):
+        if self.quitting:
+            return
+        self.update_check_manual = self.update_check_manual or manual
+        if self.update_reply:
+            return
+        request = QtNetwork.QNetworkRequest(QtCore.QUrl(UPDATE_FEED_URL))
+        request.setRawHeader(b"Accept", b"application/vnd.github+json")
+        request.setRawHeader(b"User-Agent", f"WeverseGrabber/{APP_VERSION}".encode("ascii"))
+        request.setTransferTimeout(8000)
+        request.setAttribute(
+            QtNetwork.QNetworkRequest.Attribute.RedirectPolicyAttribute,
+            QtNetwork.QNetworkRequest.RedirectPolicy.ManualRedirectPolicy,
+        )
+        self.update_reply = self.update_network.get(request)
+        self.update_reply.finished.connect(self.show_update_result)
+
+    @QtCore.Slot()
+    def show_update_result(self):
+        reply = self.update_reply
+        manual = self.update_check_manual
+        self.update_reply = None
+        self.update_check_manual = False
+        try:
+            if self.quitting:
+                return
+            status = reply.attribute(QtNetwork.QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+            if reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError or status != 200:
+                raise ValueError("暂时无法获取发行信息，请稍后重试。")
+            update = available_update(json.loads(bytes(reply.readAll())), sys.platform)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            if manual:
+                message = str(exc) if type(exc) is ValueError else "收到的版本信息无效，请稍后重试。"
+                QtWidgets.QMessageBox.warning(self, "检查更新", message)
+            return
+        finally:
+            reply.deleteLater()
+
+        if not update:
+            if manual:
+                QtWidgets.QMessageBox.information(self, "检查更新", f"当前已是最新版本 v{APP_VERSION}。")
+            return
+
+        dialog = QtWidgets.QMessageBox(self)
+        dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setWindowTitle("发现新版")
+        dialog.setIcon(QtWidgets.QMessageBox.Icon.Information)
+        dialog.setText(f"v{update.version} 已发布，你正在使用 v{APP_VERSION}。")
+        dialog.setInformativeText("选择保存位置后，应用会下载适合你系统的安装包。")
+        download = dialog.addButton("下载最新版", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        dialog.addButton("稍后", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+
+        def download_clicked():
+            if dialog.clickedButton() == download:
+                QtCore.QTimer.singleShot(0, lambda: self.download_update(update))
+
+        dialog.finished.connect(download_clicked)
+        dialog.open()
+
+    def download_update(self, update):
+        if self.quitting:
+            return
+        if self.update_download:
+            self.update_download.show()
+            return
+
+        directory = QtCore.QStandardPaths.writableLocation(
+            QtCore.QStandardPaths.StandardLocation.DownloadLocation
+        )
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "保存新版安装包", os.path.join(directory, update.filename)
+        )
+        if not path:
+            return
+        suffix = os.path.splitext(update.filename)[1]
+        if not path.lower().endswith(suffix.lower()):
+            QtWidgets.QMessageBox.warning(self, "下载最新版", f"文件名需要以 {suffix} 结尾。")
+            return
+        output = QtCore.QSaveFile(path)
+        if not output.open(QtCore.QIODevice.OpenModeFlag.WriteOnly):
+            QtWidgets.QMessageBox.warning(self, "下载最新版", output.errorString())
+            return
+
+        progress = QtWidgets.QProgressDialog("正在下载新版安装包…", "取消", 0, 100, self)
+        progress.setWindowTitle("下载最新版")
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setValue(0)
+        self.update_download = progress
+
+        request = QtNetwork.QNetworkRequest(QtCore.QUrl(update.url))
+        request.setTransferTimeout(20000)
+        request.setAttribute(
+            QtNetwork.QNetworkRequest.Attribute.RedirectPolicyAttribute,
+            QtNetwork.QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy,
+        )
+        reply = self.update_network.get(request)
+        written = 0
+        write_error = ""
+
+        def write_chunk():
+            nonlocal written, write_error
+            if write_error or progress.wasCanceled():
+                return
+            data = reply.readAll()
+            if data.size() > update.size - written:
+                write_error = "收到的文件大小与发布信息不符。"
+            elif output.write(data) != data.size():
+                write_error = output.errorString()
+            else:
+                written += data.size()
+            if write_error and reply.isRunning():
+                reply.abort()
+
+        def finish():
+            if not progress.wasCanceled() and reply.error() == QtNetwork.QNetworkReply.NetworkError.NoError:
+                write_chunk()
+            status = reply.attribute(QtNetwork.QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+            if progress.wasCanceled() or self.quitting:
+                output.cancelWriting()
+                message = None
+            elif write_error or reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError or status != 200:
+                output.cancelWriting()
+                message = write_error or "下载失败，请检查网络后重试。"
+            elif written != update.size:
+                output.cancelWriting()
+                message = "安装包下载不完整，请重试。"
+            elif not output.commit():
+                message = output.errorString()
+            else:
+                message = ""
+
+            self.update_download = None
+            progress.hide()
+            progress.deleteLater()
+            reply.deleteLater()
+            if message:
+                QtWidgets.QMessageBox.warning(self, "下载最新版", message)
+            elif message == "":
+                QtWidgets.QMessageBox.information(
+                    self, "下载完成", f"已保存至：\n{path}\n\n退出当前版本后，可打开文件安装。"
+                )
+
+        progress.canceled.connect(reply.abort)
+        reply.readyRead.connect(write_chunk)
+        reply.downloadProgress.connect(
+            lambda received, _: progress.setValue(min(100, received * 100 // update.size))
+        )
+        reply.finished.connect(finish)
+        progress.show()
+
     def _keepalive_tick(self):
         """登录态保活：access token 丢失或剩 48h 内时自动续期（静默，失败不打扰）"""
         if not self.api.refresh_token:
@@ -1421,8 +1601,12 @@ class MainWindow(QtWidgets.QMainWindow):
             # 失败则等下一小时再试，不打扰用户
 
     def quit_app(self):
-        self.stop_monitor(silent=True)
-        QtWidgets.QApplication.quit()
+        self.quitting = True
+        self.keepalive_timer.stop()
+        if self.worker:
+            self.stop_monitor()
+        else:
+            QtWidgets.QApplication.quit()
 
     def closeEvent(self, event):
         if self.worker and self.worker.isRunning():
@@ -1466,12 +1650,14 @@ class MainWindow(QtWidgets.QMainWindow):
     # ---------- 监控控制 ----------
 
     def toggle_monitor(self):
-        if self.worker and self.worker.isRunning():
+        if self.worker:
             self.stop_monitor()
         else:
             self.start_monitor()
 
     def start_monitor(self):
+        if self.worker or self.quitting:
+            return
         # 校验
         if not (self.cfg.get("venue_id") and self.cfg.get("booth_id")):
             QtWidgets.QMessageBox.warning(
@@ -1514,19 +1700,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.worker = MonitorWorker(
             self.api, self.cfg["venue_id"], self.cfg["booth_id"], targets,
             self.cfg["interval"], auto,
-            self.cfg.get("strategy", "stop_first") == "stop_first",
+            self.cfg.get("strategy", "stop_first") == "stop_first"
+            or self.cfg.get("license_type") == "single",
             self.cfg.get("email", ""),
             int(self.cfg.get("persons", 1) or 1),
         )
-        self.worker.log.connect(self.mlog)
-        self.worker.states.connect(self.page_monitor.apply_states)
-        self.worker.found.connect(self.on_found)
-        self.worker.reserved.connect(self.on_reserved)
-        self.worker.reserve_failed.connect(self.on_reserve_failed)
-        self.worker.round_done.connect(
-            lambda n: setattr(self.page_monitor, "rounds", n)
-        )
-        self.worker.start()
+        self.monitor_outcome = None
+        self._start_worker()
 
         pm = self.page_monitor
         pm.rounds = 0
@@ -1540,49 +1720,79 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.update_nav()
 
-    def stop_monitor(self, silent=False):
-        if self.worker:
-            self.worker.stop()
-            self.worker.wait(3000)
+    def _start_worker(self):
+        self.worker.log.connect(self.mlog)
+        self.worker.states.connect(self.page_monitor.apply_states)
+        self.worker.found.connect(self.on_found)
+        self.worker.reserved.connect(self.on_reserved)
+        self.worker.reserve_failed.connect(self.on_reserve_failed)
+        self.worker.round_done.connect(
+            lambda n: setattr(self.page_monitor, "rounds", n)
+        )
+        self.worker.uncertain.connect(self.on_uncertain)
+        self.worker.finished.connect(self.on_worker_finished)
+        for button in self.nav_btns[:-1]:
+            button.setEnabled(False)
+        self.page_monitor.btn_refresh_now.setEnabled(False)
+        self.worker.start()
+
+    def stop_monitor(self):
+        if not self.worker or self.worker.cancelled.is_set():
+            return
+        self.worker.stop()
+        pm = self.page_monitor
+        pm.timer.stop()
+        pm.btn_toggle.setEnabled(False)
+        pm.set_big("⏳ 正在停止", "等待当前网络请求结束")
+
+    @QtCore.Slot()
+    def on_worker_finished(self):
+        worker = self.worker
+        self.worker = None
+        worker.deleteLater()
         pm = self.page_monitor
         pm.timer.stop()
         pm.btn_toggle.setText("▶ 开始监控")
-        if not silent:
+        pm.btn_toggle.setEnabled(True)
+        pm.btn_refresh_now.setEnabled(True)
+        for button in self.nav_btns[:-1]:
+            button.setEnabled(True)
+
+        if self.monitor_outcome:
+            pm.set_big(*self.monitor_outcome)
+        elif worker.cancelled.is_set():
             pm.set_big("⏸ 已停止", "点击「开始监控」继续")
             self.mlog("监控已停止")
+        elif worker.one_shot:
+            pm.set_big("检查完成", "请查看目标状态和日志")
+        else:
+            pm.set_big("🎉 监控完成", "所有目标已处理")
+        if self.quitting:
+            QtWidgets.QApplication.quit()
 
     def manual_round(self):
-        """立即手动检查一轮（复用 worker 的单轮逻辑，不常驻线程）"""
-        if self.worker and self.worker.isRunning():
-            self.mlog("监控进行中，无需手动检查")
+        if self.worker or self.quitting:
             return
         targets = list(self.cfg.get("targets", []))
         if not targets:
             QtWidgets.QMessageBox.warning(self, "提示", "请先添加目标")
             return
+        self.monitor_outcome = None
         self.mlog("手动检查一轮…")
-        try:
-            states = []
-            queue_map = {}
-            for t in targets:
-                queue_map.setdefault(t["queue_id"], []).append(t)
-            for qid, tl in queue_map.items():
-                groups = self.api.get_groups(
-                    self.cfg["venue_id"], self.cfg["booth_id"], qid
-                )
-                gmap = {g["id"]: g for g in groups}
-                for t in tl:
-                    g = gmap.get(t["group_id"])
-                    states.append(dict(t, reservable=bool(g and g.get("reservable"))))
-            self.page_monitor.apply_states(states)
-            avail = [s for s in states if s["reservable"]]
-            if avail:
-                for s in avail:
-                    self.on_found(s)
-            else:
-                self.mlog("本轮检查：全部已满")
-        except Exception as e:
-            self.mlog(f"手动检查失败: {e}")
+        self.page_monitor.set_big("正在检查", "正在查询所选时段")
+        self.page_monitor.btn_toggle.setText("⏹ 停止检查")
+        self.worker = MonitorWorker(
+            self.api, self.cfg["venue_id"], self.cfg["booth_id"], targets,
+            self.cfg["interval"], False, True, one_shot=True,
+        )
+        self._start_worker()
+
+    def on_uncertain(self, detail):
+        msg = "请先在 Weverse「我的记录」确认预约结果，再重新开始监控。"
+        self.monitor_outcome = ("⚠️ 预约结果待确认", msg)
+        self.mlog(f"⚠️ {detail}。{msg}")
+        self.tray.showMessage("预约结果待确认", msg,
+                              QtWidgets.QSystemTrayIcon.MessageIcon.Warning, 10000)
 
     # ---------- 事件回调 ----------
 
@@ -1590,19 +1800,19 @@ class MainWindow(QtWidgets.QMainWindow):
         msg = f"发现空位：{t['date']} {t['time']}"
         self.mlog(f"🟢 {msg}")
         if not (self.worker and self.worker.auto_reserve):
-            play_alert()
+            threading.Thread(target=play_alert, daemon=True).start()
             self.tray.showMessage("发现空位！", msg + "，快去手动抢！",
                                   QtWidgets.QSystemTrayIcon.MessageIcon.Warning, 5000)
 
     def on_reserved(self, t, rid):
         msg = f"{t['date']} {t['time']} 抢到了！预约号: {rid}"
         self.mlog(f"🎉🎉🎉 {msg}")
-        play_alert(5)
+        threading.Thread(target=play_alert, args=(5,), daemon=True).start()
         self.tray.showMessage("🎉 抢号成功", msg,
                               QtWidgets.QSystemTrayIcon.MessageIcon.Information, 10000)
-        self.stop_monitor(silent=True)
         pm = self.page_monitor
-        pm.set_big("🎉 抢号成功", msg)
+        if self.worker and (self.worker.stop_on_first or self.worker.cancelled.is_set()):
+            self.monitor_outcome = ("🎉 抢号成功", msg)
 
         # 一次性版：抢成功一次后授权用完
         extra = ""
@@ -1615,11 +1825,6 @@ class MainWindow(QtWidgets.QMainWindow):
                      "如之后还需自动下单，请联系卖家获取新激活码。")
             self.mlog("ⓘ 一次性授权已消耗（抢成功一次），如需继续请联系卖家")
 
-        QtWidgets.QMessageBox.information(
-            self, "抢号成功",
-            f"已预约：{t['date']} {t['time']}\n预约号：{rid}\n\n"
-            f"请前往 Weverse「나의 줄서기 내역(我的记录)」确认预约详情。{extra}",
-        )
         # 从目标列表移除已抢到的
         self.cfg["targets"] = [
             x for x in self.cfg["targets"]
@@ -1629,6 +1834,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.page_activation.refresh()
         pm.refresh_lic_label()
         self.update_nav()
+
+        pm.refresh_targets_table()
+        if self.monitor_outcome and not self.quitting:
+            dialog = QtWidgets.QMessageBox(self)
+            dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+            dialog.setIcon(QtWidgets.QMessageBox.Icon.Information)
+            dialog.setWindowTitle("抢号成功")
+            dialog.setText(f"已预约：{t['date']} {t['time']}\n预约号：{rid}")
+            dialog.setInformativeText("请前往 Weverse「我的记录」确认预约详情。" + extra)
+            dialog.open()
 
     def on_reserve_failed(self, t, err):
         self.mlog(f"❌ 下单失败 {t['date']} {t['time']}: {err}")
@@ -1659,6 +1874,8 @@ def main():
 
     win = MainWindow()
     win.show()
+    if not smoke:
+        QtCore.QTimer.singleShot(1500, lambda: win.check_for_update(manual=False))
 
     if smoke:
         # 冒烟测试：逐页截图后自动退出

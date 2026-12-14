@@ -10,16 +10,9 @@ Weverse 预约 API 客户端（纯逻辑，无 UI 依赖）
 import os
 import re
 import json
-import time
 import base64
 import requests
-import urllib3
 from datetime import datetime, timezone, timedelta
-
-# 部分代理环境（如 Clash/TUN/SakuraCat 的 HTTPS 解密模式）会导致证书校验失败，
-# 程序自动降级重试，关闭安全警告避免刷屏
-# 注：大陆用户使用前需自行开启 VPN/代理，否则无法访问 Weverse
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 BASE_API = "https://waiting-api.weverse.io"
 TOKEN_REFRESH_URL = "https://queues.weverse.io/account-api/v1/token/refresh"
@@ -47,38 +40,17 @@ class ApiError(Exception):
         self.status_code = status_code
 
 
-def _safe_request(method, url, retries=2, **kwargs):
-    """带网络环境自适应的请求。
+def _safe_request(method, url, **kwargs):
+    """只有只读请求允许在连接失败时重试，所有请求都校验证书。"""
+    if method != "GET":
+        return requests.request(method, url, timeout=(4, 8), allow_redirects=False, **kwargs)
 
-    降级链（依次尝试，成功即返）：
-      1. 默认环境：跟随系统代理 + 严格证书校验
-      2. 默认环境 + 跳过证书校验  ← 兼容代理 HTTPS 解密（大陆买家常见）
-      3. 本地探测代理（扫常见端口）+ 严格校验
-         ← 兼容"代理活着但系统代理设置没写入/失效"（SakuraCat/Clash 常见）
-      4. 本地探测代理 + 跳过校验
-      5. 绕过代理直连 + 严格校验   ← 兼容能直连的网络
-      6. 绕过代理直连 + 跳过校验   ← 最后兜底
-    """
-    NO_PROXY = {"http": None, "https": None}
-    levels = [
-        {},
-        {"verify": False},
-        {"proxies": NO_PROXY},
-        {"proxies": NO_PROXY, "verify": False},
-    ]
-
-    last_exc = None
-    for extra in levels:
-        for attempt in range(retries):
-            try:
-                merged = {**kwargs, **extra}
-                return requests.request(method, url, timeout=10, **merged)
-            except Exception as e:
-                last_exc = e
-                # 当前等级内重试一次（应对偶发抖动），仍失败则降级
-                if attempt < retries - 1:
-                    time.sleep(0.8)
-    raise last_exc
+    try:
+        return requests.request(method, url, timeout=(4, 8), **kwargs)
+    except requests.exceptions.SSLError:
+        raise
+    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+        return requests.request(method, url, timeout=(4, 8), **kwargs)
 
 
 class WeverseAPI:
@@ -126,32 +98,30 @@ class WeverseAPI:
         """用 refresh_token 刷新（会轮换，成功后自动保存新 token）"""
         if not self.refresh_token:
             return False
-        for attempt in range(3):
-            try:
-                resp = _safe_request(
-                    "POST",
-                    TOKEN_REFRESH_URL,
-                    json={"refreshToken": self.refresh_token},
-                    headers={
-                        "content-type": "application/json",
-                        "user-agent": COMMON_HEADERS["user-agent"],
-                        "origin": "https://queues.weverse.io",
-                        "referer": "https://queues.weverse.io/",
-                    },
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    self.access_token = data.get("accessToken", "")
-                    self.refresh_token = data.get("refreshToken", "")
-                    self._save_tokens()
-                    return True
+        try:
+            resp = _safe_request(
+                "POST",
+                TOKEN_REFRESH_URL,
+                json={"refreshToken": self.refresh_token},
+                headers={
+                    "content-type": "application/json",
+                    "user-agent": COMMON_HEADERS["user-agent"],
+                    "origin": "https://queues.weverse.io",
+                    "referer": "https://queues.weverse.io/",
+                },
+            )
+            if resp.status_code != 200:
                 return False
-            except Exception:
-                if attempt < 2:
-                    time.sleep(1)
-                else:
-                    return False
-        return False
+            data = resp.json()
+            access = data.get("accessToken")
+            refresh = data.get("refreshToken")
+            if not access or not refresh:
+                return False
+            self.access_token, self.refresh_token = access, refresh
+            self._save_tokens()
+            return True
+        except (ValueError, AttributeError, requests.RequestException):
+            return False
 
     def _jwt_expiry(self, token):
         if not token:
@@ -308,7 +278,10 @@ class WeverseAPI:
             )
             if resp.status_code == 200:
                 data = resp.json()
-                return True, data.get("reservationId"), 200
+                reservation_id = data.get("reservationId")
+                if reservation_id:
+                    return True, reservation_id, 200
+                return False, "平台未返回预约号", None
             # 401 → 尝试刷新后让调用方重试
             return False, f"[{resp.status_code}] {resp.text[:200]}", resp.status_code
         except Exception as e:
