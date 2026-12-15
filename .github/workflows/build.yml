@@ -28,7 +28,13 @@ jobs:
 
       - name: 安装依赖
         run: |
-          pip install pyinstaller requests pillow PySide6_Essentials
+          pip install pyinstaller requests pillow PySide6_Essentials cryptography
+
+      - name: 核对离线授权公钥
+        run: python -c 'from license_client import require_public_key; require_public_key()'
+
+      - name: 测试离线授权逻辑
+        run: python -m unittest discover -s tests -v
 
       - name: 生成图标
         run: python make_icon.py
@@ -52,11 +58,12 @@ jobs:
             --icon assets/app.ico \
             --exclude-module PySide6_WebEngine --exclude-module tkinter app.py
 
-      - name: 验证 Windows 可执行文件能启动
+      - name: 验证 Windows 成品启动、绑机及核销
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $app = Start-Process -FilePath "dist/Weverse抢号助手.exe" -ArgumentList "--smoke" -PassThru
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $app = Start-Process -FilePath "dist/Weverse抢号助手.exe" -ArgumentList "--verify-package" -PassThru
           if (-not $app.WaitForExit(60000)) {
             $app.Kill()
             throw "应用未在 60 秒内完成启动检查"

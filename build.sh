@@ -15,7 +15,8 @@ if [ ! -f assets/app.icns ] || [ ! -f assets/app.ico ]; then
 fi
 
 echo "==> 2/4 安装 PyInstaller"
-pip3 install pyinstaller >/dev/null 2>&1 || pip3 install --user pyinstaller
+python3 -m pip install pyinstaller cryptography
+python3 -c 'from license_client import require_public_key; require_public_key()'
 
 echo "==> 3/4 打包中…"
 # macOS 用 onedir（.app 标准形态，避免 onefile 启动器双 Dock 图标问题）
@@ -54,7 +55,7 @@ else
 fi
 echo ""
 echo "⚠️ 发售前检查清单："
-echo "   1. app.py 的 SECRET 与「激活码清单」一致（本批码已绑定，请勿再改）"
-echo "   2. 已生成的激活码发买家即可，无需再要机器码"
+echo "   1. 验证同一码无法在其他设备激活"
+echo "   2. 向买家收机器码，用本地发码工具签发"
 echo "   3. 打包产物务必在另一台电脑实测一遍五步流程"
 echo "   4. 未签名应用：买家首次打开需右键→打开（mac）或点「仍要运行」（Win）"

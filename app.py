@@ -13,29 +13,23 @@ import sys
 import json
 import time
 import threading
-import hmac
-import hashlib
+import uuid
 import platform
 import subprocess
+import tempfile
 from datetime import datetime
 
 import requests
 
 from PySide6 import QtCore, QtGui, QtNetwork, QtWidgets
 
+from license_client import LicenseError, ask as local_license, device_id, normalize_key, valid_key, verify
 from release_info import APP_VERSION, UPDATE_FEED_URL, available_update
 from wvs_api import WeverseAPI, ApiError
 
-# ============ 授权配置（与 keygen.py 保持一致，发售前请勿再改！） ============
-# ★ 当前 SECRET 已绑定「激活码清单」里的全部密钥，改动会让已生成密钥全部失效
-SECRET = "1a305d05de7db7b150e042ece8a8477c"
-
-# 可选：云端核销接口（部署后填入地址，未部署留空 = 离线模式）
-# 传入后每个密钥只能激活一台设备，防止密钥被共享
-VERIFY_URL = ""
-
 APP_NAME = "Weverse 抢号助手"
 BRAND_A, BRAND_B = "#00B4AA", "#2D79E4"
+PACKAGE_CHECK_DIR = tempfile.TemporaryDirectory(prefix="weverse-package-") if "--verify-package" in sys.argv else None
 
 
 # ============================================================
@@ -49,6 +43,8 @@ def app_dir():
 
 def data_dir():
     """配置存储目录：打包后放用户主目录，避免写进 .app 内部"""
+    if PACKAGE_CHECK_DIR:
+        return PACKAGE_CHECK_DIR.name
     if getattr(sys, "frozen", False):
         base = os.path.expanduser("~/Weverse抢号助手")
         os.makedirs(base, exist_ok=True)
@@ -56,64 +52,12 @@ def data_dir():
     return app_dir()
 
 
+def license_request(action, code, **values):
+    return local_license(action, code, state_path=os.path.join(data_dir(), "license-usage.sqlite3"), **values)
+
+
 def now_str():
     return datetime.now().strftime("%H:%M:%S")
-
-
-# ---------- 密钥池授权（预生成激活码模式，支持永久版/一次性版） ----------
-
-KEY_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"  # 32字符表，排除易混字符
-
-
-def _key_derive(serial: str, single: bool = False) -> str:
-    """由序列号推导4位校验码（防伪造/防碰撞）。
-    永久版沿用旧算法（兼容已发出的永久码）；一次性版追加盐值区分类型。"""
-    msg = (serial + "|SINGLE") if single else serial
-    h = hmac.new(SECRET.encode(), msg.encode(), hashlib.sha256).hexdigest()
-    n = int(h[:5], 16)
-    return "".join(KEY_ALPHABET[(n >> (5 * i)) & 0x1F] for i in range(4))
-
-
-def normalize_key(key) -> str:
-    return (key or "").strip().upper().replace(" ", "")
-
-
-def check_key(key) -> tuple:
-    """校验激活码，返回 (格式有效?, 是否一次性版)。
-    同一格式 XXXX-XXXX-XXXX-XXXX，末位校验码自动区分类型。"""
-    k = normalize_key(key)
-    parts = k.split("-")
-    if len(parts) != 4 or any(len(p) != 4 for p in parts):
-        return False, False
-    if any(c not in KEY_ALPHABET for c in "".join(parts)):
-        return False, False
-    serial = "".join(parts[:3])
-    if _key_derive(serial, single=False) == parts[3]:
-        return True, False   # 永久版
-    if _key_derive(serial, single=True) == parts[3]:
-        return True, True    # 一次性版
-    return False, False
-
-
-def valid_key_format(key) -> bool:
-    return check_key(key)[0]
-
-
-def cloud_activate(key) -> tuple:
-    """云端单次核销（VERIFY_URL 未配置时直接放行）。返回 (成功?, 说明)"""
-    if not VERIFY_URL:
-        return True, ""
-    try:
-        r = requests.get(VERIFY_URL, params={"key": key}, timeout=8)
-        r.raise_for_status()
-        if r.json().get("used"):
-            return False, "该激活码已在其他设备使用"
-        r2 = requests.post(VERIFY_URL, json={"key": key}, timeout=8)
-        if r2.ok and r2.json().get("ok"):
-            return True, ""
-        return False, "云端核销失败：" + r2.text[:100]
-    except Exception:
-        return True, "（云端不可达，已离线激活）"
 
 
 def play_alert(repeat=3):
@@ -303,9 +247,10 @@ class MonitorWorker(QtCore.QThread):
     reserve_failed = QtCore.Signal(dict, str)
     round_done = QtCore.Signal(int)
     uncertain = QtCore.Signal(str)
+    license_failed = QtCore.Signal(str)
 
     def __init__(self, api, venue_id, booth_id, targets, interval,
-                 auto_reserve, stop_on_first, email="", persons=1, one_shot=False):
+                 auto_reserve, stop_on_first, email="", persons=1, one_shot=False, license_key="", license_type=""):
         super().__init__()
         self.api = api
         self.venue_id = venue_id
@@ -317,12 +262,21 @@ class MonitorWorker(QtCore.QThread):
         self.email = email
         self.persons = persons
         self.one_shot = one_shot
+        self.license_key = license_key
+        self.license_type = license_type
         self.cancelled = threading.Event()
 
     def stop(self):
         self.cancelled.set()
 
     def run(self):
+        if self.auto_reserve:
+            try:
+                if license_request("check", self.license_key) != self.license_type:
+                    raise LicenseError("授权类型已变化，请重新激活")
+            except LicenseError as exc:
+                self.license_failed.emit(str(exc))
+                return
         previously_available = set()
         rnd = 0
         # 按 queue_id 分组，同日期只请求一次
@@ -370,6 +324,15 @@ class MonitorWorker(QtCore.QThread):
                     self.log.emit(f"发现空位 {t['date']} {t['time']}，正在下单（{self.persons}人）…")
                     if self.cancelled.is_set():
                         return
+                    attempt = uuid.uuid4().hex
+                    try:
+                        kind = license_request("begin", self.license_key, attempt=attempt)
+                    except LicenseError as exc:
+                        self.license_failed.emit(str(exc))
+                        return
+                    if self.cancelled.is_set():
+                        self.finish_license(kind, attempt, "rejected")
+                        return
                     ok, info, code = self.api.reserve(
                         self.venue_id, self.booth_id,
                         t["queue_id"], t["group_id"], self.email or None,
@@ -384,6 +347,7 @@ class MonitorWorker(QtCore.QThread):
                                 applicants_count=self.persons,
                             )
                     if ok:
+                        self.finish_license(kind, attempt, "success")
                         self.reserved.emit(dict(t), str(info))
                         if self.stop_on_first:
                             return
@@ -393,17 +357,31 @@ class MonitorWorker(QtCore.QThread):
                             queue_map = {}
                             for x in self.targets:
                                 queue_map.setdefault(x["queue_id"], []).append(x)
-                    elif code is None or not 400 <= code < 500:
+                    elif code in (None, 408) or not 400 <= code < 500:
                         self.uncertain.emit(f"{t['date']} {t['time']}：{info}")
                         return
                     else:
+                        settled = self.finish_license(kind, attempt, "rejected")
                         self.reserve_failed.emit(dict(t), str(info))
+                        if not settled:
+                            self.license_failed.emit("预约授权待结算，请联系卖家")
+                            return
 
             self.round_done.emit(rnd)
 
             if self.one_shot or not queue_map:
                 return
             self.cancelled.wait(self.interval)
+
+    def finish_license(self, kind, attempt, outcome):
+        if kind != "single":
+            return True
+        try:
+            license_request("finish", self.license_key, attempt=attempt, outcome=outcome)
+            return True
+        except LicenseError as exc:
+            self.log.emit(f"一次性授权待结算，请联系卖家：{exc}")
+            return False
 
 
 # ============================================================
@@ -438,7 +416,7 @@ class ActivationPage(QtWidgets.QWidget):
         row2 = QtWidgets.QHBoxLayout()
         row2.addWidget(QtWidgets.QLabel("激活码"))
         self.ed_key = QtWidgets.QLineEdit()
-        self.ed_key.setPlaceholderText("XXXX-XXXX-XXXX-XXXX（向卖家购买）")
+        self.ed_key.setPlaceholderText("粘贴卖家按本机机器码签发的 WV1. 激活码")
         self.ed_key.setText(self.mw.cfg.get("license_key", ""))
         row2.addWidget(self.ed_key, 1)
         btn_paste = QtWidgets.QPushButton("粘贴")
@@ -448,6 +426,9 @@ class ActivationPage(QtWidgets.QWidget):
             )
         )
         row2.addWidget(btn_paste)
+        btn_device = QtWidgets.QPushButton("复制本机机器码")
+        btn_device.clicked.connect(self.copy_device_code)
+        row2.addWidget(btn_device)
         cl.addLayout(row2)
 
         self.lab_status = QtWidgets.QLabel()
@@ -464,6 +445,9 @@ class ActivationPage(QtWidgets.QWidget):
         self.btn_skip.clicked.connect(lambda: self.mw.goto(1))
         rowbtn.addWidget(self.btn_activate)
         rowbtn.addWidget(self.btn_change)
+        btn_recheck = QtWidgets.QPushButton("核对后恢复一次性授权")
+        btn_recheck.clicked.connect(self.resolve_pending_license)
+        rowbtn.addWidget(btn_recheck)
         rowbtn.addStretch(1)
         rowbtn.addWidget(self.btn_skip)
         cl.addLayout(rowbtn)
@@ -475,7 +459,7 @@ class ActivationPage(QtWidgets.QWidget):
             "· 永久版激活码：解锁自动下单，长期有效，后续活动通用\n"
             "· 一次性激活码：解锁自动下单，挂机不限时长；\n"
             "  抢成功一次后失效，如需再抢请联系卖家购买新码\n"
-            "· 激活码类型由程序自动识别，粘贴后无需选择"
+            "· 请把本机机器码发给卖家，再粘贴收到的专用激活码"
         ))
         lay.addWidget(tip)
         lay.addStretch(1)
@@ -537,26 +521,47 @@ class ActivationPage(QtWidgets.QWidget):
         self.refresh()
         self.mw.update_nav()
 
+    def resolve_pending_license(self):
+        key = self.mw.cfg.get("license_key", "")
+        if self.mw.worker or self.mw.cfg.get("license_type") != "single" or not key:
+            QtWidgets.QMessageBox.information(self, "无法恢复", "请先停止监控并确认当前使用的是一次性授权。")
+            return
+        answer = QtWidgets.QMessageBox.question(
+            self, "确认预约结果", "你已在 Weverse 预约记录中确认上次没有预约成功？",
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No,
+        )
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        try:
+            license_request("confirm_rejected", key)
+        except LicenseError as exc:
+            QtWidgets.QMessageBox.warning(self, "无法恢复", str(exc))
+        else:
+            QtWidgets.QMessageBox.information(self, "授权已恢复", "可以重新开始监控。")
+
+    def copy_device_code(self):
+        try:
+            code = device_id()
+        except LicenseError as exc:
+            QtWidgets.QMessageBox.warning(self, "无法复制机器码", str(exc))
+            return
+        QtWidgets.QApplication.clipboard().setText(code)
+        QtWidgets.QMessageBox.information(self, "机器码已复制", "把机器码发给卖家即可签发本机专用授权。")
+
     def do_activate(self):
         key = normalize_key(self.ed_key.text())
         if not key:
             QtWidgets.QMessageBox.warning(self, "提示", "请输入激活码")
             return
-        valid, is_single = check_key(key)
-        if not valid:
-            QtWidgets.QMessageBox.warning(
-                self, "激活失败",
-                "激活码无效，请检查是否复制完整\n（格式：XXXX-XXXX-XXXX-XXXX）",
-            )
+        if not valid_key(key):
+            QtWidgets.QMessageBox.warning(self, "激活失败", "此版本需要新版离线绑机激活码，请复制机器码并联系卖家。")
             return
-        if is_single and key in self.mw.cfg.get("used_single_keys", []):
-            QtWidgets.QMessageBox.warning(
-                self, "激活失败",
-                "该一次性激活码已消耗（抢成功过一次）。\n"
-                "如需继续使用自动下单，请联系卖家获取新激活码。",
-            )
-            return
-        ok, note = cloud_activate(key)
+        try:
+            is_single = license_request("activate", key) == "single"
+            ok, note = True, ""
+        except LicenseError as exc:
+            ok, note = False, str(exc)
         if ok:
             self.mw.cfg["activated"] = True
             self.mw.cfg["license_key"] = key
@@ -1311,6 +1316,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setMinimumSize(1020, 700)
 
         self.cfg = load_config()
+        try:
+            self.cfg["license_type"], _ = verify(self.cfg.get("license_key") or "")
+        except LicenseError:
+            self.cfg["activated"] = False
+            self.cfg["license_key"] = ""
         self.api = WeverseAPI(
             token_cache_path=os.path.join(data_dir(), ".token_cache.json")
         )
@@ -1719,6 +1729,8 @@ class MainWindow(QtWidgets.QMainWindow):
             or self.cfg.get("license_type") == "single",
             self.cfg.get("email", ""),
             int(self.cfg.get("persons", 1) or 1),
+            license_key=self.cfg.get("license_key", ""),
+            license_type=self.cfg.get("license_type", ""),
         )
         self.monitor_outcome = None
         self._start_worker()
@@ -1737,6 +1749,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _start_worker(self):
         self.worker.log.connect(self.mlog)
+        self.worker.license_failed.connect(self.on_license_failed)
         self.worker.states.connect(self.page_monitor.apply_states)
         self.worker.found.connect(self.on_found)
         self.worker.reserved.connect(self.on_reserved)
@@ -1811,6 +1824,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---------- 事件回调 ----------
 
+    def on_license_failed(self, message):
+        self.monitor_outcome = ("⚠️ 授权未通过", message)
+        self.mlog(message)
+        self.tray.showMessage("授权未通过", message, QtWidgets.QSystemTrayIcon.MessageIcon.Warning, 10000)
+
     def on_found(self, t):
         msg = f"发现空位：{t['date']} {t['time']}"
         self.mlog(f"🟢 {msg}")
@@ -1833,8 +1851,6 @@ class MainWindow(QtWidgets.QMainWindow):
         extra = ""
         if self.cfg.get("license_type") == "single":
             self.cfg["activated"] = False
-            if self.cfg.get("license_key"):
-                self.cfg.setdefault("used_single_keys", []).append(self.cfg["license_key"])
             self.cfg["license_key"] = ""
             extra = ("\n\nⓘ 本次为一次性授权，已随本次抢成功消耗完毕。\n"
                      "如之后还需自动下单，请联系卖家获取新激活码。")
@@ -1875,6 +1891,16 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(QSS)
     app.setApplicationName(APP_NAME)
+
+    if PACKAGE_CHECK_DIR:
+        from package_check import verify_package
+        verify_package(os.path.join(data_dir(), "license-usage.sqlite3"))
+        window = MainWindow()
+        window.show()
+        if not window.isVisible():
+            raise RuntimeError("应用主窗口未打开")
+        QtCore.QTimer.singleShot(300, app.quit)
+        sys.exit(app.exec())
 
     cfg = load_config()
     smoke = "--smoke" in sys.argv
