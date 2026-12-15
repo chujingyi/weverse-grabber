@@ -1319,6 +1319,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.quitting = False
         self.monitor_outcome = None
         self.update_network = QtNetwork.QNetworkAccessManager(self)
+        self.update_direct_network = QtNetwork.QNetworkAccessManager(self)
+        self.update_direct_network.setProxy(
+            QtNetwork.QNetworkProxy(QtNetwork.QNetworkProxy.ProxyType.NoProxy)
+        )
         self.update_reply = None
         self.update_check_manual = False
         self.update_download = None
@@ -1436,6 +1440,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.update_check_manual = self.update_check_manual or manual
         if self.update_reply:
             return
+        self._request_update(self.update_network)
+
+    def _request_update(self, network):
         request = QtNetwork.QNetworkRequest(QtCore.QUrl(UPDATE_FEED_URL))
         request.setRawHeader(b"Accept", b"application/vnd.github+json")
         request.setRawHeader(b"User-Agent", f"WeverseGrabber/{APP_VERSION}".encode("ascii"))
@@ -1444,21 +1451,29 @@ class MainWindow(QtWidgets.QMainWindow):
             QtNetwork.QNetworkRequest.Attribute.RedirectPolicyAttribute,
             QtNetwork.QNetworkRequest.RedirectPolicy.ManualRedirectPolicy,
         )
-        self.update_reply = self.update_network.get(request)
+        self.update_reply = network.get(request)
         self.update_reply.finished.connect(self.show_update_result)
 
     @QtCore.Slot()
     def show_update_result(self):
         reply = self.update_reply
+        network = reply.manager()
+        status = reply.attribute(QtNetwork.QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+        failed = reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError or status != 200
+        if failed and not self.quitting and network == self.update_network and status != 404:
+            reply.deleteLater()
+            self._request_update(self.update_direct_network)
+            return
+
         manual = self.update_check_manual
         self.update_reply = None
         self.update_check_manual = False
         try:
             if self.quitting:
                 return
-            status = reply.attribute(QtNetwork.QNetworkRequest.Attribute.HttpStatusCodeAttribute)
-            if reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError or status != 200:
-                raise ValueError("暂时无法获取发行信息，请稍后重试。")
+            if failed:
+                detail = f"HTTP {status}" if status is not None else reply.errorString()
+                raise ValueError(f"暂时无法获取发行信息。请检查网络后重试。\n{detail}")
             update = available_update(json.loads(bytes(reply.readAll())), sys.platform)
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             if manual:
@@ -1484,12 +1499,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
         def download_clicked():
             if dialog.clickedButton() == download:
-                QtCore.QTimer.singleShot(0, lambda: self.download_update(update))
+                QtCore.QTimer.singleShot(0, lambda: self.download_update(update, network))
 
         dialog.finished.connect(download_clicked)
         dialog.open()
 
-    def download_update(self, update):
+    def download_update(self, update, network):
         if self.quitting:
             return
         if self.update_download:
@@ -1526,7 +1541,7 @@ class MainWindow(QtWidgets.QMainWindow):
             QtNetwork.QNetworkRequest.Attribute.RedirectPolicyAttribute,
             QtNetwork.QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy,
         )
-        reply = self.update_network.get(request)
+        reply = network.get(request)
         written = 0
         write_error = ""
 
