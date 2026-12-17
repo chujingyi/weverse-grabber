@@ -253,6 +253,62 @@ class WeverseAPI:
             raise ApiError(f"获取时段失败 [{resp.status_code}]", resp.status_code)
         return resp.json().get("groups", [])
 
+    # ================= 同意书（预约前置条件） =================
+
+    def get_agreements(self, venue_id, booth_id):
+        """获取该展位要求的同意书列表，返回 (list, 错误信息)。
+        每项形如 {id, required, title, agreed}"""
+        try:
+            resp = _safe_request(
+                "GET",
+                f"{BASE_API}/api/v1/venues/{venue_id}/booths/{booth_id}/agreements",
+                params={"language": "zh_cn"},
+                headers=self._auth_headers(),
+            )
+            if resp.status_code != 200:
+                return [], f"HTTP {resp.status_code}"
+            data = resp.json()
+            items = data if isinstance(data, list) else data.get("agreements", [])
+            return items or [], ""
+        except Exception as e:
+            return [], f"网络异常: {e}"
+
+    def consent_agreements(self, venue_id, booth_id, agreement_ids):
+        """记录同意（等同于在页面上勾选必选同意书）。返回 (成功?, 说明)"""
+        ids = [int(x) for x in agreement_ids]
+        if not ids:
+            return True, "无需同意"
+        try:
+            resp = _safe_request(
+                "POST",
+                f"{BASE_API}/api/v1/venues/{venue_id}/booths/{booth_id}/agreements/consents",
+                json={"agreementIds": ids},
+                headers=self._auth_headers(),
+            )
+            if resp.status_code == 200:
+                return True, f"已同意 {ids}"
+            return False, f"[{resp.status_code}] {resp.text[:120]}"
+        except Exception as e:
+            return False, f"网络异常: {e}"
+
+    def ensure_agreements(self, venue_id, booth_id):
+        """补齐所有必选且未同意的同意书。返回 (是否齐备, 说明)"""
+        items, err = self.get_agreements(venue_id, booth_id)
+        if err:
+            return False, f"读取同意书失败：{err}"
+        missing = [a.get("id") for a in items if a.get("required") and not a.get("agreed")]
+        if not missing:
+            return True, "同意书已齐备"
+        ok, note = self.consent_agreements(venue_id, booth_id, missing)
+        if not ok:
+            return False, f"自动同意失败：{note}"
+        items2, err2 = self.get_agreements(venue_id, booth_id)
+        if not err2:
+            still = [a.get("id") for a in items2 if a.get("required") and not a.get("agreed")]
+            if still:
+                return False, f"同意后复核仍未通过：{still}"
+        return True, f"已自动勾选必选同意书 {missing}"
+
     # ================= 下单 =================
 
     def reserve(self, venue_id, booth_id, queue_id, group_id, email=None, applicants_count=1):

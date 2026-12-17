@@ -10,6 +10,7 @@ Weverse 抢号助手 · 桌面版 P0
 """
 import os
 import sys
+import re
 import json
 import time
 import threading
@@ -322,9 +323,26 @@ class MonitorWorker(QtCore.QThread):
     def stop(self):
         self.cancelled.set()
 
+    def _ensure_agreements(self):
+        """补齐必选同意书，失败不影响监控（下单时还有一次兜底重试）"""
+        try:
+            ok, note = self.api.ensure_agreements(self.venue_id, self.booth_id)
+            if ok:
+                if "自动勾选" in note:
+                    self.log.emit(f"☑ {note}")
+            else:
+                self.log.emit(f"⚠️ 同意书检查：{note}")
+            return ok
+        except Exception as exc:
+            self.log.emit(f"⚠️ 同意书检查异常：{exc}")
+            return False
+
     def run(self):
         previously_available = set()
         rnd = 0
+        # 自动补齐必选同意书（新场次常会新增必选项，未勾会导致下单 400）
+        if self.auto_reserve:
+            self._ensure_agreements()
         # 按 queue_id 分组，同日期只请求一次
         queue_map = {}
         for t in self.targets:
@@ -370,11 +388,25 @@ class MonitorWorker(QtCore.QThread):
                     self.log.emit(f"发现空位 {t['date']} {t['time']}，正在下单（{self.persons}人）…")
                     if self.cancelled.is_set():
                         return
+                    consent_retried = False
                     ok, info, code = self.api.reserve(
                         self.venue_id, self.booth_id,
                         t["queue_id"], t["group_id"], self.email or None,
                         applicants_count=self.persons,
                     )
+                    # 400 且提示未同意同意书：自动补齐后重试一次
+                    # （首次请求已被服务端拒绝、未产生预约，重试不会重复下单）
+                    if (not ok and code == 400 and not self.cancelled.is_set()
+                            and not consent_retried
+                            and ("동의" in str(info) or "agreement" in str(info).lower())):
+                        consent_retried = True
+                        self.log.emit("同意书未勾选，自动补勾后重试…")
+                        if self._ensure_agreements() and not self.cancelled.is_set():
+                            ok, info, code = self.api.reserve(
+                                self.venue_id, self.booth_id,
+                                t["queue_id"], t["group_id"], self.email or None,
+                                applicants_count=self.persons,
+                            )
                     if not ok and code == 401 and not self.cancelled.is_set():
                         self.log.emit("登录态过期，自动刷新后重试…")
                         if self.api.refresh_tokens() and not self.cancelled.is_set():

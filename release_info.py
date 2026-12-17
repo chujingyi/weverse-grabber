@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import quote
 
-APP_VERSION = "0.4.1"
+APP_VERSION = "0.4.2"
 # This repository must expose its releases to customers without a GitHub login.
 UPDATE_REPOSITORY = "chujingyi/weverse-grabber"
 UPDATE_FEED_URL = f"https://api.github.com/repos/{UPDATE_REPOSITORY}/releases/latest"
