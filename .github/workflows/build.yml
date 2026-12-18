@@ -1,105 +1,30 @@
-name: build-release
-
+name: Dual channel Windows verification
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
-  workflow_dispatch:
-
+    branches: ['build/dual-channel-*']
+permissions:
+  contents: read
 jobs:
-  build:
-    permissions:
-      contents: read
+  windows:
+    runs-on: windows-latest
     strategy:
+      fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - channel: legacy
+            version: 0.4.3
+          - channel: bound
+            version: 0.5.0
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-
-      - name: 核对发布版本
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: python -c 'import os, sys; from release_info import APP_VERSION; sys.exit(0 if os.environ["GITHUB_REF_NAME"] == f"v{APP_VERSION}" else f"发布标签应为 v{APP_VERSION}")'
-
-      - name: 安装依赖
-        run: |
-          pip install pyinstaller requests pillow PySide6_Essentials
-
-      - name: 生成图标
-        run: python make_icon.py
-
-      - name: 打包 (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          pyinstaller --name "Weverse抢号助手" --onedir --windowed --noconfirm --clean \
-            --icon assets/app.icns \
-            --exclude-module PySide6_WebEngine --exclude-module tkinter app.py
-          hdiutil create -volname "Weverse抢号助手" \
-            -srcfolder "dist/Weverse抢号助手.app" -ov -format UDZO \
-            "dist/Weverse抢号助手-mac.dmg"
-
-      - name: 打包 (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          pyinstaller --name "Weverse抢号助手" --onefile --windowed --noconfirm --clean \
-            --icon assets/app.ico \
-            --exclude-module PySide6_WebEngine --exclude-module tkinter app.py
-
-      - name: 验证 Windows 可执行文件能启动
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $app = Start-Process -FilePath "dist/Weverse抢号助手.exe" -ArgumentList "--smoke" -PassThru
-          if (-not $app.WaitForExit(60000)) {
-            $app.Kill()
-            throw "应用未在 60 秒内完成启动检查"
-          }
-          if ($app.ExitCode -ne 0) { throw "启动检查失败：退出码 $($app.ExitCode)" }
-
-      - name: 上传构建产物 (macOS)
-        if: runner.os == 'macOS'
-        uses: actions/upload-artifact@v4
+          python-version: '3.12'
+      - run: python -m pip install pyinstaller requests PySide6_Essentials cryptography
+      - run: python -m unittest discover -s tests -v
+      - run: python build_channels.py --channel ${{ matrix.channel }} --version ${{ matrix.version }} --verify --out verified
+      - uses: actions/upload-artifact@v4
         with:
-          name: weverse-grabber-mac
-          path: dist/*.dmg
-
-      - name: 上传构建产物 (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
-        with:
-          name: weverse-grabber-windows
-          path: dist/*.exe
-
-  publish:
-    if: github.ref_type == 'tag'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: weverse-grabber-*
-          path: release-files
-          merge-multiple: true
-
-      - name: 发布 Release
-        uses: softprops/action-gh-release@v2
-        with:
-          draft: true
-          fail_on_unmatched_files: true
-          files: |
-            release-files/*.dmg
-            release-files/*.exe
-
-      - name: 两个平台的安装包上传后正式发布
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          name: verified-windows-${{ matrix.channel }}
+          path: verified/*.exe
+          if-no-files-found: error

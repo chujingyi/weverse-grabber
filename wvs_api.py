@@ -11,6 +11,9 @@ import os
 import re
 import json
 import base64
+import tempfile
+import threading
+import uuid
 import requests
 from datetime import datetime, timezone, timedelta
 
@@ -55,47 +58,88 @@ def _safe_request(method, url, **kwargs):
 
 class WeverseAPI:
     def __init__(self, token_cache_path=None):
-        self.access_token = None
-        self.refresh_token = None
+        self._tokens = (None, None)
+        self.session_id = uuid.uuid4().hex
+        self._refresh_lock = threading.Lock()
         self.token_cache_path = token_cache_path
         self._load_tokens()
 
     # ================= Token 管理 =================
+
+    @property
+    def access_token(self):
+        return self._tokens[0]
+
+    @property
+    def refresh_token(self):
+        return self._tokens[1]
 
     def _load_tokens(self):
         if self.token_cache_path and os.path.exists(self.token_cache_path):
             try:
                 with open(self.token_cache_path, encoding="utf-8") as f:
                     d = json.load(f)
-                self.access_token = d.get("accessToken")
-                self.refresh_token = d.get("refreshToken")
-            except Exception:
+                self._tokens = (d.get("accessToken"), d.get("refreshToken"))
+                self.session_id = d.get("sessionId") or self.session_id
+                if not d.get("sessionId") and any(self._tokens):
+                    self._save_tokens(self._tokens, self.session_id)
+            except (OSError, ValueError, AttributeError):
                 pass
 
-    def _save_tokens(self):
+    def _save_tokens(self, tokens, session_id):
         if not self.token_cache_path:
             return
+        directory = os.path.dirname(os.path.abspath(self.token_cache_path))
+        tmp = None
         try:
-            with open(self.token_cache_path, "w", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=directory, delete=False
+            ) as f:
+                tmp = f.name
                 json.dump(
-                    {"accessToken": self.access_token, "refreshToken": self.refresh_token},
+                    {"accessToken": tokens[0], "refreshToken": tokens[1], "sessionId": session_id},
                     f,
                 )
-        except Exception:
-            pass
+            os.replace(tmp, self.token_cache_path)
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
 
     def set_cookie_string(self, cookie_str):
-        """从浏览器复制的整段 Cookie 中提取双 token"""
+        """验证完整 Cookie，再整体替换现有登录凭证。"""
+        cookie = {}
         for part in cookie_str.split(";"):
-            part = part.strip()
-            if part.startswith("we2_access_token="):
-                self.access_token = part.split("=", 1)[1]
-            elif part.startswith("we2_refresh_token="):
-                self.refresh_token = part.split("=", 1)[1]
-        self._save_tokens()
+            name, _, value = part.partition("=")
+            cookie[name.strip()] = value.strip()
+        tokens = cookie.get("we2_access_token"), cookie.get("we2_refresh_token")
+        if not all(tokens):
+            return False, "Cookie 不完整，请重新复制完整的一行。"
+        with self._refresh_lock:
+            candidate = WeverseAPI()
+            candidate._tokens = tokens
+            ok, info = candidate.test_login()
+            if not ok and candidate.refresh_tokens():
+                ok, info = candidate.test_login()
+            if not ok:
+                return False, info
+            session_id = self.session_id if tokens == self._tokens else candidate.session_id
+            try:
+                self._save_tokens(candidate._tokens, session_id)
+            except OSError:
+                return False, "无法保存登录凭证，请检查本机数据目录。"
+            self._tokens = candidate._tokens
+            self.session_id = session_id
+            return True, info
 
     def refresh_tokens(self):
         """用 refresh_token 刷新（会轮换，成功后自动保存新 token）"""
+        previous = self._tokens
+        with self._refresh_lock:
+            if previous != self._tokens:
+                return bool(self.access_token)
+            return self._refresh_tokens()
+
+    def _refresh_tokens(self):
         if not self.refresh_token:
             return False
         try:
@@ -117,8 +161,12 @@ class WeverseAPI:
             refresh = data.get("refreshToken")
             if not access or not refresh:
                 return False
-            self.access_token, self.refresh_token = access, refresh
-            self._save_tokens()
+            self._tokens = (access, refresh)
+            try:
+                self._save_tokens(self._tokens, self.session_id)
+            except OSError:
+                # 平台已轮换凭证，即使本地写入失败也保留本次登录。
+                pass
             return True
         except (ValueError, AttributeError, requests.RequestException):
             return False
@@ -153,12 +201,13 @@ class WeverseAPI:
         """带认证的请求头（monitor 无需认证，下单/登录需要）"""
         headers = dict(COMMON_HEADERS)
         headers["content-type"] = "application/json"
-        if self.access_token:
+        access_token, refresh_token = self._tokens
+        if access_token:
             headers["cookie"] = (
-                f"we2_access_token={self.access_token}; "
-                f"we2_refresh_token={self.refresh_token or ''}; we2_service_lang=ko"
+                f"we2_access_token={access_token}; "
+                f"we2_refresh_token={refresh_token or ''}; we2_service_lang=ko"
             )
-            headers["authorization"] = f"Bearer {self.access_token}"
+            headers["authorization"] = f"Bearer {access_token}"
         return headers
 
     # ================= 登录 =================
@@ -170,7 +219,10 @@ class WeverseAPI:
                 "GET", f"{BASE_API}/api/v2/user/me", headers=self._auth_headers()
             )
             if resp.status_code == 200:
-                return True, resp.json()
+                info = resp.json()
+                if isinstance(info, dict) and info:
+                    return True, info
+                return False, "登录验证未返回账号信息。"
             return False, f"登录验证失败 [{resp.status_code}] {resp.text[:120]}"
         except Exception as e:
             return False, f"网络异常: {e}"
@@ -252,6 +304,62 @@ class WeverseAPI:
         if resp.status_code != 200:
             raise ApiError(f"获取时段失败 [{resp.status_code}]", resp.status_code)
         return resp.json().get("groups", [])
+
+    # ================= 同意书（预约前置条件） =================
+
+    def get_agreements(self, venue_id, booth_id):
+        """获取该展位要求的同意书列表，返回 (list, 错误信息)。
+        每项形如 {id, required, title, agreed}"""
+        try:
+            resp = _safe_request(
+                "GET",
+                f"{BASE_API}/api/v1/venues/{venue_id}/booths/{booth_id}/agreements",
+                params={"language": "zh_cn"},
+                headers=self._auth_headers(),
+            )
+            if resp.status_code != 200:
+                return [], f"HTTP {resp.status_code}"
+            data = resp.json()
+            items = data if isinstance(data, list) else data.get("agreements", [])
+            return items or [], ""
+        except Exception as e:
+            return [], f"网络异常: {e}"
+
+    def consent_agreements(self, venue_id, booth_id, agreement_ids):
+        """记录同意（等同于在页面上勾选必选同意书）。返回 (成功?, 说明)"""
+        ids = [int(x) for x in agreement_ids]
+        if not ids:
+            return True, "无需同意"
+        try:
+            resp = _safe_request(
+                "POST",
+                f"{BASE_API}/api/v1/venues/{venue_id}/booths/{booth_id}/agreements/consents",
+                json={"agreementIds": ids},
+                headers=self._auth_headers(),
+            )
+            if resp.status_code == 200:
+                return True, f"已同意 {ids}"
+            return False, f"[{resp.status_code}] {resp.text[:120]}"
+        except Exception as e:
+            return False, f"网络异常: {e}"
+
+    def ensure_agreements(self, venue_id, booth_id):
+        """补齐所有必选且未同意的同意书。返回 (是否齐备, 说明)"""
+        items, err = self.get_agreements(venue_id, booth_id)
+        if err:
+            return False, f"读取同意书失败：{err}"
+        missing = [a.get("id") for a in items if a.get("required") and not a.get("agreed")]
+        if not missing:
+            return True, "同意书已齐备"
+        ok, note = self.consent_agreements(venue_id, booth_id, missing)
+        if not ok:
+            return False, f"自动同意失败：{note}"
+        items2, err2 = self.get_agreements(venue_id, booth_id)
+        if not err2:
+            still = [a.get("id") for a in items2 if a.get("required") and not a.get("agreed")]
+            if still:
+                return False, f"同意后复核仍未通过：{still}"
+        return True, f"已自动勾选必选同意书 {missing}"
 
     # ================= 下单 =================
 
