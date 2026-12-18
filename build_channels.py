@@ -64,7 +64,9 @@ def build(staging, channel, version, python, verify):
     is_mac = sys.platform == "darwin"
     if not is_mac and sys.platform != "win32":
         raise RuntimeError("请在 macOS 或 Windows 上构建对应平台的安装包")
-    name = "Weverse抢号助手-绑机版" if is_mac and channel == "bound" else "Weverse抢号助手"
+    name = "WeverseGrabber"
+    if is_mac:
+        name = "Weverse抢号助手-绑机版" if channel == "bound" else "Weverse抢号助手"
     mac_options = ["--target-arch", "universal2"] if is_mac else []
     subprocess.run(
         [
@@ -108,12 +110,12 @@ def main():
         staging = stage(args.channel, args.version)
     except ValueError as exc:
         parser.error(str(exc))
-    print(f"[{args.channel}] 舞台目录 {staging}")
+    print(f"[{args.channel}] Staging: {staging}", flush=True)
     installer = build(staging, args.channel, args.version, Path(args.python), args.verify)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     shutil.copy2(installer, out / installer.name)
-    print(f"[{args.channel}] 产物 {out / installer.name}")
+    print(f"[{args.channel}] Installer: {out / installer.name}")
 
 
 if __name__ == "__main__":

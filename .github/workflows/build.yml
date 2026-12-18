@@ -2,6 +2,8 @@ name: Dual channel Windows verification
 on:
   push:
     branches: ['build/dual-channel-*']
+env:
+  PYTHONUTF8: "1"
 permissions:
   contents: read
 jobs:
