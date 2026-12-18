@@ -14,9 +14,9 @@ jobs:
       matrix:
         include:
           - channel: legacy
-            version: 0.4.3
+            version: 0.4.4
           - channel: bound
-            version: 0.5.0
+            version: 0.5.1
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

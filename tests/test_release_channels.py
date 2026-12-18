@@ -43,6 +43,8 @@ class ReleaseChannelTest(unittest.TestCase):
             ):
                 with self.subTest(channel=channel):
                     stage = build_channels.stage(channel, previous)
+                    for shared in ("app.py", "wvs_api.py"):
+                        self.assertEqual((stage / shared).read_bytes(), (source / shared).read_bytes())
                     spec = importlib.util.spec_from_file_location("review_stage", stage / "release_info.py")
                     updater = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(updater)

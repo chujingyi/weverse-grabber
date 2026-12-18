@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import quote
 
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.5.1"
 APP_CHANNEL = "bound"
 CHANNEL_REPOSITORIES = {
     "legacy": "chujingyi/weverse-grabber",

@@ -1690,12 +1690,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
         def download_clicked():
             if dialog.clickedButton() == download:
-                QtCore.QTimer.singleShot(0, lambda: self.download_update(update, network))
+                QtCore.QTimer.singleShot(0, lambda: self.download_update(update))
 
         dialog.finished.connect(download_clicked)
         dialog.open()
 
-    def download_update(self, update, network):
+    def download_update(self, update):
         if self.quitting:
             return
         if self.update_download:
@@ -1714,6 +1714,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if not path.lower().endswith(suffix.lower()):
             QtWidgets.QMessageBox.warning(self, "下载最新版", f"文件名需要以 {suffix} 结尾。")
             return
+        # GitHub 的版本接口和文件 CDN 可能经由不同的网络路径。
+        self._download_update_file(update, path, self.update_network, self.update_direct_network)
+
+    def _download_update_file(self, update, path, network, fallback=None):
         output = QtCore.QSaveFile(path)
         if not output.open(QtCore.QIODevice.OpenModeFlag.WriteOnly):
             QtWidgets.QMessageBox.warning(self, "下载最新版", output.errorString())
@@ -1726,38 +1730,47 @@ class MainWindow(QtWidgets.QMainWindow):
         progress.setValue(0)
         self.update_download = progress
 
-        request = QtNetwork.QNetworkRequest(QtCore.QUrl(update.url))
-        request.setTransferTimeout(20000)
-        request.setAttribute(
-            QtNetwork.QNetworkRequest.Attribute.RedirectPolicyAttribute,
-            QtNetwork.QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy,
-        )
-        reply = network.get(request)
         written = 0
         write_error = ""
+        reply = None
+        status_attr = QtNetwork.QNetworkRequest.Attribute.HttpStatusCodeAttribute
 
-        def write_chunk():
+        def write_chunk(current):
             nonlocal written, write_error
-            if write_error or progress.wasCanceled():
+            if write_error or progress.wasCanceled() or current.attribute(status_attr) != 200:
                 return
-            data = reply.readAll()
+            data = current.readAll()
             if data.size() > update.size - written:
                 write_error = "收到的文件大小与发布信息不符。"
             elif output.write(data) != data.size():
                 write_error = output.errorString()
             else:
                 written += data.size()
-            if write_error and reply.isRunning():
-                reply.abort()
+            if write_error and current.isRunning():
+                current.abort()
 
-        def finish():
-            if not progress.wasCanceled() and reply.error() == QtNetwork.QNetworkReply.NetworkError.NoError:
-                write_chunk()
-            status = reply.attribute(QtNetwork.QNetworkRequest.Attribute.HttpStatusCodeAttribute)
-            if progress.wasCanceled() or self.quitting:
+        def finish(current, remaining_redirects):
+            status = current.attribute(status_attr)
+            success = current.error() == QtNetwork.QNetworkReply.NetworkError.NoError
+            canceled = progress.wasCanceled() or self.quitting
+            if not canceled and success and status in (301, 302, 303, 307, 308):
+                target = current.attribute(QtNetwork.QNetworkRequest.Attribute.RedirectionTargetAttribute)
+                if target is not None and remaining_redirects:
+                    target = current.url().resolved(target)
+                    host = target.host().lower()
+                    if target.scheme() == "https" and not target.userInfo() and (
+                        host == "github.com" or host.endswith(".githubusercontent.com")
+                    ):
+                        current.deleteLater()
+                        request_file(target, remaining_redirects - 1)
+                        return
+            if not canceled and success:
+                write_chunk(current)
+            retry = not canceled and not write_error and (not success or status != 200) and fallback
+            if canceled:
                 output.cancelWriting()
                 message = None
-            elif write_error or reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError or status != 200:
+            elif write_error or not success or status != 200:
                 output.cancelWriting()
                 message = write_error or "下载失败，请检查网络后重试。"
             elif written != update.size:
@@ -1771,7 +1784,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.update_download = None
             progress.hide()
             progress.deleteLater()
-            reply.deleteLater()
+            current.deleteLater()
+            if retry:
+                self._download_update_file(update, path, fallback)
+                return
             if message:
                 QtWidgets.QMessageBox.warning(self, "下载最新版", message)
             elif message == "":
@@ -1779,13 +1795,27 @@ class MainWindow(QtWidgets.QMainWindow):
                     self, "下载完成", f"已保存至：\n{path}\n\n退出当前版本后，可打开文件安装。"
                 )
 
-        progress.canceled.connect(reply.abort)
-        reply.readyRead.connect(write_chunk)
-        reply.downloadProgress.connect(
-            lambda received, _: progress.setValue(min(100, received * 100 // update.size))
-        )
-        reply.finished.connect(finish)
+        def request_file(url, remaining_redirects):
+            nonlocal reply
+            request = QtNetwork.QNetworkRequest(url)
+            request.setTransferTimeout(20000)
+            request.setRawHeader(b"User-Agent", f"WeverseGrabber/{APP_VERSION}".encode("ascii"))
+            request.setAttribute(QtNetwork.QNetworkRequest.Attribute.Http2AllowedAttribute, False)
+            request.setAttribute(
+                QtNetwork.QNetworkRequest.Attribute.RedirectPolicyAttribute,
+                QtNetwork.QNetworkRequest.RedirectPolicy.ManualRedirectPolicy,
+            )
+            current = reply = network.get(request)
+            current.readyRead.connect(lambda: write_chunk(current))
+            current.downloadProgress.connect(
+                lambda received, _: progress.setValue(min(100, received * 100 // update.size))
+                if current.attribute(status_attr) == 200 else None
+            )
+            current.finished.connect(lambda: finish(current, remaining_redirects))
+
+        progress.canceled.connect(lambda: reply.abort() if reply and reply.isRunning() else None)
         progress.show()
+        request_file(QtCore.QUrl(update.url), 5)
 
     def _keepalive_tick(self):
         """登录态保活：access token 丢失或剩 48h 内时自动续期（静默，失败不打扰）"""
