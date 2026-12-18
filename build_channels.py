@@ -109,7 +109,7 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     print(f"[{args.channel}] 舞台目录 {staging}")
-    installer = build(staging, args.channel, args.version, Path(args.python))
+    installer = build(staging, args.channel, args.version, Path(args.python), args.verify)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     shutil.copy2(installer, out / installer.name)
