@@ -13,29 +13,24 @@ import sys
 import json
 import time
 import threading
-import hmac
-import hashlib
+import uuid
 import platform
 import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 import requests
 
 from PySide6 import QtCore, QtGui, QtNetwork, QtWidgets
 
+from auth_backend import AUTH_KIND, LicenseError, ask as local_license, device_id, normalize_key, valid_key, verify
 from release_info import APP_VERSION, UPDATE_FEED_URL, available_update
 from wvs_api import WeverseAPI, ApiError
 
-# ============ 授权配置（与 keygen.py 保持一致，发售前请勿再改！） ============
-# ★ 当前 SECRET 已绑定「激活码清单」里的全部密钥，改动会让已生成密钥全部失效
-SECRET = "1a305d05de7db7b150e042ece8a8477c"
-
-# 可选：云端核销接口（部署后填入地址，未部署留空 = 离线模式）
-# 传入后每个密钥只能激活一台设备，防止密钥被共享
-VERIFY_URL = ""
-
 APP_NAME = "Weverse 抢号助手"
 BRAND_A, BRAND_B = "#00B4AA", "#2D79E4"
+PACKAGE_CHECK_DIR = tempfile.TemporaryDirectory(prefix="weverse-package-") if "--verify-package" in sys.argv else None
 
 
 # ============================================================
@@ -49,6 +44,8 @@ def app_dir():
 
 def data_dir():
     """配置存储目录：打包后放用户主目录，避免写进 .app 内部"""
+    if PACKAGE_CHECK_DIR:
+        return PACKAGE_CHECK_DIR.name
     if getattr(sys, "frozen", False):
         base = os.path.expanduser("~/Weverse抢号助手")
         os.makedirs(base, exist_ok=True)
@@ -56,64 +53,14 @@ def data_dir():
     return app_dir()
 
 
+def license_request(action, code, **values):
+    if AUTH_KIND == "legacy":
+        values["used_keys"] = load_config().get("used_single_keys", [])
+    return local_license(action, code, state_path=os.path.join(data_dir(), "license-usage.sqlite3"), **values)
+
+
 def now_str():
     return datetime.now().strftime("%H:%M:%S")
-
-
-# ---------- 密钥池授权（预生成激活码模式，支持永久版/一次性版） ----------
-
-KEY_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"  # 32字符表，排除易混字符
-
-
-def _key_derive(serial: str, single: bool = False) -> str:
-    """由序列号推导4位校验码（防伪造/防碰撞）。
-    永久版沿用旧算法（兼容已发出的永久码）；一次性版追加盐值区分类型。"""
-    msg = (serial + "|SINGLE") if single else serial
-    h = hmac.new(SECRET.encode(), msg.encode(), hashlib.sha256).hexdigest()
-    n = int(h[:5], 16)
-    return "".join(KEY_ALPHABET[(n >> (5 * i)) & 0x1F] for i in range(4))
-
-
-def normalize_key(key) -> str:
-    return (key or "").strip().upper().replace(" ", "")
-
-
-def check_key(key) -> tuple:
-    """校验激活码，返回 (格式有效?, 是否一次性版)。
-    同一格式 XXXX-XXXX-XXXX-XXXX，末位校验码自动区分类型。"""
-    k = normalize_key(key)
-    parts = k.split("-")
-    if len(parts) != 4 or any(len(p) != 4 for p in parts):
-        return False, False
-    if any(c not in KEY_ALPHABET for c in "".join(parts)):
-        return False, False
-    serial = "".join(parts[:3])
-    if _key_derive(serial, single=False) == parts[3]:
-        return True, False   # 永久版
-    if _key_derive(serial, single=True) == parts[3]:
-        return True, True    # 一次性版
-    return False, False
-
-
-def valid_key_format(key) -> bool:
-    return check_key(key)[0]
-
-
-def cloud_activate(key) -> tuple:
-    """云端单次核销（VERIFY_URL 未配置时直接放行）。返回 (成功?, 说明)"""
-    if not VERIFY_URL:
-        return True, ""
-    try:
-        r = requests.get(VERIFY_URL, params={"key": key}, timeout=8)
-        r.raise_for_status()
-        if r.json().get("used"):
-            return False, "该激活码已在其他设备使用"
-        r2 = requests.post(VERIFY_URL, json={"key": key}, timeout=8)
-        if r2.ok and r2.json().get("ok"):
-            return True, ""
-        return False, "云端核销失败：" + r2.text[:100]
-    except Exception:
-        return True, "（云端不可达，已离线激活）"
 
 
 def play_alert(repeat=3):
@@ -139,7 +86,8 @@ def play_alert(repeat=3):
 # 配置持久化
 # ============================================================
 
-CONFIG_PATH = os.path.join(data_dir(), "config.json")
+LEGACY_CONFIG_PATH = os.path.join(data_dir(), "config.json")
+CONFIG_PATH = os.path.join(data_dir(), "config-bound.json") if AUTH_KIND == "bound" else LEGACY_CONFIG_PATH
 
 DEFAULT_CONFIG = {
     "activated": False,
@@ -150,10 +98,9 @@ DEFAULT_CONFIG = {
     "venue_id": None,
     "booth_id": None,
     "booth_name": "",
-    "email": "",
-    "targets": [],          # [{date,time,queue_id,group_id}] 顺序=优先级
+    "targets": [],          # 按展位保存，列表顺序为预约优先级
     "strategy": "stop_first",  # stop_first | all
-    "interval": 5,
+    "interval": 3,
     "auto_reserve": True,
 }
 
@@ -163,9 +110,30 @@ def load_config():
     try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
             cfg.update(json.load(f))
+    except FileNotFoundError:
+        if AUTH_KIND == "bound" and os.path.exists(LEGACY_CONFIG_PATH):
+            migrate_bound_config(cfg)
     except Exception:
         pass
     return cfg
+
+
+def migrate_bound_config(cfg):
+    """Keep settings and earlier bound activation while leaving the legacy file intact."""
+    try:
+        with open(LEGACY_CONFIG_PATH, encoding="utf-8") as f:
+            previous = json.load(f)
+        if not isinstance(previous, dict):
+            return
+    except (OSError, ValueError):
+        return
+    cfg.update(previous)
+    cfg["used_single_keys"] = []
+    if not valid_key(cfg.get("license_key") or ""):
+        cfg["activated"] = False
+        cfg["license_key"] = ""
+        cfg["license_type"] = DEFAULT_CONFIG["license_type"]
+    save_config(cfg)
 
 
 def save_config(cfg):
@@ -174,6 +142,40 @@ def save_config(cfg):
             json.dump(cfg, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
+
+
+def verify_config_isolation():
+    # 只在 --verify-package 的临时数据目录中执行。
+    fixture = {"booth_name": "legacy fixture", "activated": True, "license_key": "OLD-KEY"}
+    with open(LEGACY_CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(fixture, f)
+    cfg = load_config()
+    if AUTH_KIND == "bound":
+        if CONFIG_PATH == LEGACY_CONFIG_PATH or cfg.get("license_key") or cfg.get("activated"):
+            raise RuntimeError("绑机版不应读取旧版激活状态")
+        cfg["booth_name"] = "bound fixture"
+        save_config(cfg)
+        with open(LEGACY_CONFIG_PATH, encoding="utf-8") as f:
+            if json.load(f) != fixture:
+                raise RuntimeError("绑机版改写了旧版的配置")
+    elif CONFIG_PATH != LEGACY_CONFIG_PATH or cfg.get("license_key") != fixture["license_key"]:
+        raise RuntimeError("旧码版没有读取原配置")
+
+
+def booth_scope(data):
+    return data.get("venue_id"), data.get("booth_id")
+
+
+def active_targets(cfg):
+    scope = booth_scope(cfg)
+    return [target for target in cfg["targets"] if all(scope) and booth_scope(target) == scope]
+
+
+def target_persons(target):
+    try:
+        return max(1, int(target.get("persons") or 1))
+    except (TypeError, ValueError):
+        return 1
 
 
 # ============================================================
@@ -303,9 +305,11 @@ class MonitorWorker(QtCore.QThread):
     reserve_failed = QtCore.Signal(dict, str)
     round_done = QtCore.Signal(int)
     uncertain = QtCore.Signal(str)
+    license_failed = QtCore.Signal(str)
+    preflight_failed = QtCore.Signal(str)
 
     def __init__(self, api, venue_id, booth_id, targets, interval,
-                 auto_reserve, stop_on_first, email="", persons=1, one_shot=False):
+                 auto_reserve, stop_on_first, email="", one_shot=False, license_key="", license_type=""):
         super().__init__()
         self.api = api
         self.venue_id = venue_id
@@ -315,16 +319,60 @@ class MonitorWorker(QtCore.QThread):
         self.auto_reserve = auto_reserve
         self.stop_on_first = stop_on_first
         self.email = email
-        self.persons = persons
         self.one_shot = one_shot
+        self.license_key = license_key
+        self.license_type = license_type
         self.cancelled = threading.Event()
 
     def stop(self):
         self.cancelled.set()
 
+    def _ensure_agreements(self):
+        """补齐必选同意书，失败不影响监控（下单时还有一次兜底重试）"""
+        try:
+            ok, note = self.api.ensure_agreements(self.venue_id, self.booth_id)
+            if ok:
+                if "自动勾选" in note:
+                    self.log.emit(f"☑ {note}")
+            else:
+                self.log.emit(f"⚠️ 同意书检查：{note}")
+            return ok
+        except Exception as exc:
+            self.log.emit(f"⚠️ 同意书检查异常：{exc}")
+            return False
+
     def run(self):
+        if self.auto_reserve:
+            try:
+                if license_request("check", self.license_key) != self.license_type:
+                    raise LicenseError("授权类型已变化，请重新激活")
+            except LicenseError as exc:
+                self.license_failed.emit(str(exc))
+                return
+            try:
+                queues = self.api.get_timed_queues(self.venue_id, self.booth_id)
+                max_persons = max(1, int(queues.get("maxPersonsByTeam") or 1))
+            except (ApiError, ValueError, TypeError, AttributeError, requests.RequestException):
+                if not self.cancelled.is_set():
+                    self.preflight_failed.emit("无法确认当前展位的预约人数上限，请稍后重试。")
+                return
+            valid_targets = []
+            for target in self.targets:
+                if target_persons(target) > max_persons:
+                    self.reserve_failed.emit(target, f"本场最多可约 {max_persons} 人，请调整目标人数。")
+                else:
+                    valid_targets.append(target)
+            if not valid_targets:
+                self.preflight_failed.emit("所选目标均超过当前展位的预约人数上限。")
+                return
+            self.targets = valid_targets
+        if self.cancelled.is_set():
+            return
         previously_available = set()
         rnd = 0
+        # 自动补齐必选同意书（新场次常会新增必选项，未勾会导致下单 400）
+        if self.auto_reserve:
+            self._ensure_agreements()
         # 按 queue_id 分组，同日期只请求一次
         queue_map = {}
         for t in self.targets:
@@ -334,26 +382,48 @@ class MonitorWorker(QtCore.QThread):
             rnd += 1
             results = []
             newly = []
-            for qid, tlist in queue_map.items():
+            # 多个日期并行查询（并发数=日期数，最多 6），单轮从“日期数×500ms”降到约 150ms
+            queue_ids = list(queue_map)
+            groups_by_queue = {}
+            if len(queue_ids) == 1:
+                qid = queue_ids[0]
+                try:
+                    groups_by_queue[qid] = self.api.get_groups(self.venue_id, self.booth_id, qid)
+                except Exception as e:
+                    groups_by_queue[qid] = e
+            else:
+                with ThreadPoolExecutor(max_workers=min(6, len(queue_ids))) as pool:
+                    futures = {
+                        pool.submit(self.api.get_groups, self.venue_id, self.booth_id, qid): qid
+                        for qid in queue_ids
+                    }
+                    for fut in as_completed(futures):
+                        qid = futures[fut]
+                        try:
+                            groups_by_queue[qid] = fut.result()
+                        except Exception as e:
+                            groups_by_queue[qid] = e
+            for qid in queue_ids:
                 if self.cancelled.is_set():
                     return
-                try:
-                    groups = self.api.get_groups(self.venue_id, self.booth_id, qid)
-                    gmap = {g["id"]: g for g in groups}
-                    for t in tlist:
-                        g = gmap.get(t["group_id"])
-                        ok = bool(g and g.get("reservable"))
-                        results.append(dict(t, reservable=ok))
-                        key = (qid, t["group_id"])
-                        if ok:
-                            newly.append(t)
-                        else:
-                            previously_available.discard(key)
-                except Exception as e:
-                    msg = f"查询失败({tlist[0]['date']}): {e}"
+                tlist = queue_map[qid]
+                got = groups_by_queue.get(qid)
+                if isinstance(got, Exception):
+                    msg = f"查询失败({tlist[0]['date']}): {got}"
                     self.log.emit(msg)
                     for t in tlist:
-                        results.append(dict(t, reservable=None, error=str(e)))
+                        results.append(dict(t, reservable=None, error=str(got)))
+                    continue
+                gmap = {g["id"]: g for g in got}
+                for t in tlist:
+                    g = gmap.get(t["group_id"])
+                    ok = bool(g and g.get("reservable"))
+                    results.append(dict(t, reservable=ok))
+                    key = (qid, t["group_id"])
+                    if ok:
+                        newly.append(t)
+                    else:
+                        previously_available.discard(key)
 
             if self.cancelled.is_set():
                 return
@@ -367,23 +437,48 @@ class MonitorWorker(QtCore.QThread):
                     self.found.emit(dict(t))
                     previously_available.add(key)
                 if self.auto_reserve:
-                    self.log.emit(f"发现空位 {t['date']} {t['time']}，正在下单（{self.persons}人）…")
+                    persons = target_persons(t)
+                    self.log.emit(f"发现空位 {t['date']} {t['time']}，正在下单（{persons}人）…")
                     if self.cancelled.is_set():
+                        return
+                    consent_retried = False
+                    attempt = uuid.uuid4().hex
+                    try:
+                        kind = license_request("begin", self.license_key, attempt=attempt)
+                    except LicenseError as exc:
+                        self.license_failed.emit(str(exc))
+                        return
+                    if self.cancelled.is_set():
+                        self.finish_license(kind, attempt, "rejected")
                         return
                     ok, info, code = self.api.reserve(
                         self.venue_id, self.booth_id,
                         t["queue_id"], t["group_id"], self.email or None,
-                        applicants_count=self.persons,
+                        applicants_count=persons,
                     )
+                    # 400 且提示未同意同意书：自动补齐后重试一次
+                    # （首次请求已被服务端拒绝，未产生预约，重试不会重复下单）
+                    if (not ok and code == 400 and not self.cancelled.is_set()
+                            and not consent_retried
+                            and ("동의" in str(info) or "agreement" in str(info).lower())):
+                        consent_retried = True
+                        self.log.emit("同意书未勾选，自动补勾后重试…")
+                        if self._ensure_agreements() and not self.cancelled.is_set():
+                            ok, info, code = self.api.reserve(
+                                self.venue_id, self.booth_id,
+                                t["queue_id"], t["group_id"], self.email or None,
+                                applicants_count=persons,
+                            )
                     if not ok and code == 401 and not self.cancelled.is_set():
                         self.log.emit("登录态过期，自动刷新后重试…")
                         if self.api.refresh_tokens() and not self.cancelled.is_set():
                             ok, info, code = self.api.reserve(
                                 self.venue_id, self.booth_id,
                                 t["queue_id"], t["group_id"], self.email or None,
-                                applicants_count=self.persons,
+                                applicants_count=persons,
                             )
                     if ok:
+                        self.finish_license(kind, attempt, "success")
                         self.reserved.emit(dict(t), str(info))
                         if self.stop_on_first:
                             return
@@ -393,17 +488,31 @@ class MonitorWorker(QtCore.QThread):
                             queue_map = {}
                             for x in self.targets:
                                 queue_map.setdefault(x["queue_id"], []).append(x)
-                    elif code is None or not 400 <= code < 500:
+                    elif code in (None, 408) or not 400 <= code < 500:
                         self.uncertain.emit(f"{t['date']} {t['time']}：{info}")
                         return
                     else:
+                        settled = self.finish_license(kind, attempt, "rejected")
                         self.reserve_failed.emit(dict(t), str(info))
+                        if not settled:
+                            self.license_failed.emit("预约授权待结算，请联系卖家")
+                            return
 
             self.round_done.emit(rnd)
 
             if self.one_shot or not queue_map:
                 return
             self.cancelled.wait(self.interval)
+
+    def finish_license(self, kind, attempt, outcome):
+        if kind != "single":
+            return True
+        try:
+            license_request("finish", self.license_key, attempt=attempt, outcome=outcome)
+            return True
+        except LicenseError as exc:
+            self.log.emit(f"一次性授权待结算，请联系卖家：{exc}")
+            return False
 
 
 # ============================================================
@@ -438,7 +547,10 @@ class ActivationPage(QtWidgets.QWidget):
         row2 = QtWidgets.QHBoxLayout()
         row2.addWidget(QtWidgets.QLabel("激活码"))
         self.ed_key = QtWidgets.QLineEdit()
-        self.ed_key.setPlaceholderText("XXXX-XXXX-XXXX-XXXX（向卖家购买）")
+        self.ed_key.setPlaceholderText(
+            "粘贴卖家按本机机器码签发的 WV1. 激活码" if AUTH_KIND == "bound"
+            else "粘贴卖家给的激活码（形如 XXXX-XXXX-XXXX-XXXX）"
+        )
         self.ed_key.setText(self.mw.cfg.get("license_key", ""))
         row2.addWidget(self.ed_key, 1)
         btn_paste = QtWidgets.QPushButton("粘贴")
@@ -448,6 +560,10 @@ class ActivationPage(QtWidgets.QWidget):
             )
         )
         row2.addWidget(btn_paste)
+        btn_device = QtWidgets.QPushButton("复制本机机器码")
+        btn_device.clicked.connect(self.copy_device_code)
+        if AUTH_KIND == "bound":
+            row2.addWidget(btn_device)
         cl.addLayout(row2)
 
         self.lab_status = QtWidgets.QLabel()
@@ -464,6 +580,9 @@ class ActivationPage(QtWidgets.QWidget):
         self.btn_skip.clicked.connect(lambda: self.mw.goto(1))
         rowbtn.addWidget(self.btn_activate)
         rowbtn.addWidget(self.btn_change)
+        btn_recheck = QtWidgets.QPushButton("核对后恢复一次性授权")
+        btn_recheck.clicked.connect(self.resolve_pending_license)
+        rowbtn.addWidget(btn_recheck)
         rowbtn.addStretch(1)
         rowbtn.addWidget(self.btn_skip)
         cl.addLayout(rowbtn)
@@ -475,7 +594,8 @@ class ActivationPage(QtWidgets.QWidget):
             "· 永久版激活码：解锁自动下单，长期有效，后续活动通用\n"
             "· 一次性激活码：解锁自动下单，挂机不限时长；\n"
             "  抢成功一次后失效，如需再抢请联系卖家购买新码\n"
-            "· 激活码类型由程序自动识别，粘贴后无需选择"
+            + ("· 请把本机机器码发给卖家，再粘贴收到的专用激活码"
+               if AUTH_KIND == "bound" else "· 激活码请勿外传共享")
         ))
         lay.addWidget(tip)
         lay.addStretch(1)
@@ -504,7 +624,12 @@ class ActivationPage(QtWidgets.QWidget):
             self.btn_activate.setText("已激活")
             self.btn_change.setVisible(True)
         else:
-            if self.mw.cfg.get("used_single_keys"):
+            if getattr(self.mw, "license_stale", False):
+                self.lab_status.setText(
+                    "⭕ 未激活 — 已保存的激活码不适用于本版本\n"
+                    "  （请换回对应的版本，或联系卖家换发匹配的激活码）"
+                )
+            elif self.mw.cfg.get("used_single_keys"):
                 self.lab_status.setText(
                     "⭕ 未激活 — 上个一次性激活码已用完（抢成功过一次），\n"
                     "  如需继续自动下单请联系卖家获取新激活码"
@@ -537,26 +662,51 @@ class ActivationPage(QtWidgets.QWidget):
         self.refresh()
         self.mw.update_nav()
 
+    def resolve_pending_license(self):
+        key = self.mw.cfg.get("license_key", "")
+        if self.mw.worker or self.mw.cfg.get("license_type") != "single" or not key:
+            QtWidgets.QMessageBox.information(self, "无法恢复", "请先停止监控并确认当前使用的是一次性授权。")
+            return
+        answer = QtWidgets.QMessageBox.question(
+            self, "确认预约结果", "你已在 Weverse 预约记录中确认上次没有预约成功？",
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No,
+        )
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        try:
+            license_request("confirm_rejected", key)
+        except LicenseError as exc:
+            QtWidgets.QMessageBox.warning(self, "无法恢复", str(exc))
+        else:
+            QtWidgets.QMessageBox.information(self, "授权已恢复", "可以重新开始监控。")
+
+    def copy_device_code(self):
+        try:
+            code = device_id()
+        except LicenseError as exc:
+            QtWidgets.QMessageBox.warning(self, "无法复制机器码", str(exc))
+            return
+        QtWidgets.QApplication.clipboard().setText(code)
+        QtWidgets.QMessageBox.information(self, "机器码已复制", "把机器码发给卖家即可签发本机专用授权。")
+
     def do_activate(self):
         key = normalize_key(self.ed_key.text())
         if not key:
             QtWidgets.QMessageBox.warning(self, "提示", "请输入激活码")
             return
-        valid, is_single = check_key(key)
-        if not valid:
+        if not valid_key(key):
             QtWidgets.QMessageBox.warning(
                 self, "激活失败",
-                "激活码无效，请检查是否复制完整\n（格式：XXXX-XXXX-XXXX-XXXX）",
+                "此版本需要新版离线绑机激活码，请复制机器码并联系卖家。" if AUTH_KIND == "bound"
+                else "激活码无效，请检查是否复制完整（形如 XXXX-XXXX-XXXX-XXXX）。"
             )
             return
-        if is_single and key in self.mw.cfg.get("used_single_keys", []):
-            QtWidgets.QMessageBox.warning(
-                self, "激活失败",
-                "该一次性激活码已消耗（抢成功过一次）。\n"
-                "如需继续使用自动下单，请联系卖家获取新激活码。",
-            )
-            return
-        ok, note = cloud_activate(key)
+        try:
+            is_single = license_request("activate", key) == "single"
+            ok, note = True, ""
+        except LicenseError as exc:
+            ok, note = False, str(exc)
         if ok:
             self.mw.cfg["activated"] = True
             self.mw.cfg["license_key"] = key
@@ -657,6 +807,7 @@ class EventPage(QtWidgets.QWidget):
             if not booths:
                 raise ApiError("该活动没有「时段预约型」展位，暂不支持")
             self._booths = booths
+            self._parsed_venue_id = venue_id
             self.cb_booth.clear()
             for b in booths:
                 self.cb_booth.addItem(b.get("name", "?"), b["boothId"])
@@ -677,6 +828,8 @@ class EventPage(QtWidgets.QWidget):
             self.btn_parse.setEnabled(True)
 
     def _apply_booth(self, venue_id, booth):
+        if self.mw.worker:
+            return False
         self.mw.cfg["venue_id"] = venue_id
         self.mw.cfg["booth_id"] = booth["boothId"]
         self.mw.cfg["booth_name"] = booth.get("name", "")
@@ -685,14 +838,15 @@ class EventPage(QtWidgets.QWidget):
         loc = booth.get("locationDescription", "")
         self.lab_loc.setText(f"{loc}   ·   Venue {venue_id} / Booth {booth['boothId']}")
         self.mw.update_nav()
+        return True
 
     def do_next(self):
         b_idx = self.cb_booth.currentIndex()
         if b_idx < 0:
             return
         booths = getattr(self, "_booths", None)
-        if booths:
-            self._apply_booth(self.mw.cfg["venue_id"], booths[b_idx])
+        if booths and not self._apply_booth(self._parsed_venue_id, booths[b_idx]):
+            return
         self.mw.goto(2)
 
 
@@ -746,14 +900,16 @@ class LoginPage(QtWidgets.QWidget):
         rowmail.addWidget(QtWidgets.QLabel("通知邮箱（可留空）"))
         self.ed_email = QtWidgets.QLineEdit()
         self.ed_email.setPlaceholderText("留空则使用账号默认邮箱")
-        self.ed_email.setText(self.mw.cfg.get("email", ""))
+        self.ed_email.setEnabled(False)
+        self.ed_email.editingFinished.connect(self.save_notice_email)
+        self.email_account = None
         rowmail.addWidget(self.ed_email, 1)
         cl.addLayout(rowmail)
         lay.addWidget(c)
 
         self.btn_next = QtWidgets.QPushButton("下一步：选择目标 →")
         self.btn_next.setObjectName("PrimaryBtn")
-        self.btn_next.clicked.connect(lambda: self.mw.goto(3))
+        self.btn_next.clicked.connect(self.do_next)
         lay.addWidget(self.btn_next)
         lay.addStretch(1)
 
@@ -795,6 +951,12 @@ class LoginPage(QtWidgets.QWidget):
 
     def _mark_ok(self, info):
         email = info.get("maskedEmail", "")
+        account_id = info.get("userId") or info.get("id")
+        account = f"user:{account_id}" if account_id else f"session:{self.mw.api.session_id}"
+        if account != self.email_account:
+            self.email_account = account
+            self.ed_email.setText(self.mw.cfg.get("notice_emails", {}).get(account, ""))
+        self.ed_email.setEnabled(True)
         exp = self.mw.api.token_expiry()
         # 展示底层凭证（refresh token，约90天循环）而非短期 access token，
         # 避免用户误以为3天就要重新登录
@@ -818,21 +980,45 @@ class LoginPage(QtWidgets.QWidget):
         self.lab_status.setObjectName("BadText")
         self._repolish()
         self.mw.login_valid = False
+        self.ed_email.setEnabled(False)
         self.mw.update_nav()
 
+    def save_notice_email(self):
+        if not self.mw.login_valid or not self.email_account:
+            return ""
+        email = self.ed_email.text().strip()
+        emails = self.mw.cfg.setdefault("notice_emails", {})
+        if email != emails.get(self.email_account, ""):
+            if email:
+                emails[self.email_account] = email
+            else:
+                emails.pop(self.email_account, None)
+            save_config(self.mw.cfg)
+        return email
+
+    def do_next(self):
+        self.save_notice_email()
+        self.mw.goto(3)
+
     def do_test(self):
+        if self.mw.worker:
+            return
         cookie = self.ed_cookie.toPlainText().strip()
         if not cookie and not self.mw.api.access_token:
             QtWidgets.QMessageBox.warning(self, "提示", "请先粘贴 Cookie")
             return
-        if cookie:
-            self.mw.api.set_cookie_string(cookie)
         self.btn_test.setEnabled(False)
-        ok, info = self.mw.api.test_login()
-        if not ok and self.mw.api.refresh_tokens():
-            ok, info = self.mw.api.test_login()
-        self.btn_test.setEnabled(True)
+        try:
+            if cookie:
+                ok, info = self.mw.api.set_cookie_string(cookie)
+            else:
+                ok, info = self.mw.api.test_login()
+                if not ok and self.mw.api.refresh_tokens():
+                    ok, info = self.mw.api.test_login()
+        finally:
+            self.btn_test.setEnabled(True)
         if ok:
+            self.ed_cookie.clear()
             self._mark_ok(info)
         else:
             self._mark_bad(str(info))
@@ -855,6 +1041,7 @@ class TargetPage(QtWidgets.QWidget):
     def __init__(self, mw):
         super().__init__()
         self.mw = mw
+        self._loaded_scope = None
         self._slot_checks = []
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(36, 30, 36, 30)
@@ -898,7 +1085,7 @@ class TargetPage(QtWidgets.QWidget):
         cl.addWidget(self.slot_holder)
 
         rowbtn = QtWidgets.QHBoxLayout()
-        self.btn_add = QtWidgets.QPushButton("＋ 添加所选时段")
+        self.btn_add = QtWidgets.QPushButton("添加或更新所选时段")
         self.btn_add.setObjectName("PrimaryBtn")
         self.btn_add.clicked.connect(self.do_add)
         rowbtn.addWidget(self.btn_add)
@@ -946,8 +1133,12 @@ class TargetPage(QtWidgets.QWidget):
     def showEvent(self, ev):
         super().showEvent(ev)
         self.refresh_table()
-        if self.cb_date.count() == 0:
+        if self.cb_date.count() == 0 or self._loaded_scope != booth_scope(self.mw.cfg):
             self.load_dates()
+        if not active_targets(self.mw.cfg) and any(
+            not all(booth_scope(target)) for target in self.mw.cfg["targets"]
+        ):
+            self.lab_persons_hint.setText("旧版目标缺少展位信息，请为当前展位重新添加。")
 
     # ---- 日期/时段加载 ----
 
@@ -955,20 +1146,28 @@ class TargetPage(QtWidgets.QWidget):
         self.cb_date.blockSignals(True)
         self.cb_date.clear()
         self.cb_date.blockSignals(False)
+        self._loaded_scope = None
+        self.lab_persons_hint.clear()
+        self.load_slots()
         if not self.mw.cfg.get("venue_id") or not self.mw.cfg.get("booth_id"):
             return
         try:
             data = self.mw.api.get_timed_queues(
                 self.mw.cfg["venue_id"], self.mw.cfg["booth_id"]
             )
-            for q in data.get("queues", []):
-                self.cb_date.addItem(q["queuingDate"], q["id"])
             # 每场活动的最大可约人数（官方规则），同步到人数选择器
-            max_p = data.get("maxPersonsByTeam") or 1
-            self.spin_persons.setRange(1, max(1, int(max_p)))
-            cur = self.mw.cfg.get("persons", 1)
+            max_p = max(1, int(data.get("maxPersonsByTeam") or 1))
+            self.spin_persons.setRange(1, max_p)
+            cur = target_persons(self.mw.cfg)
             self.spin_persons.setValue(min(cur, max_p))
             self.lab_persons_hint.setText(f"（本场最多可约 {max_p} 人）")
+            self.cb_date.blockSignals(True)
+            try:
+                for q in data.get("queues", []):
+                    self.cb_date.addItem(q["queuingDate"], q["id"])
+            finally:
+                self.cb_date.blockSignals(False)
+            self._loaded_scope = booth_scope(self.mw.cfg)
             self.load_slots()
         except Exception as e:
             QtWidgets.QMessageBox.warning(
@@ -983,7 +1182,7 @@ class TargetPage(QtWidgets.QWidget):
                 item.widget().deleteLater()
         self._slot_checks = []
         qid = self.cb_date.currentData()
-        if not qid:
+        if not qid or self._loaded_scope != booth_scope(self.mw.cfg):
             return
         try:
             groups = self.mw.api.get_groups(
@@ -1001,42 +1200,47 @@ class TargetPage(QtWidgets.QWidget):
         self.slot_box.addStretch(1)
 
     def do_add(self):
+        scope = booth_scope(self.mw.cfg)
         qid = self.cb_date.currentData()
         date = self.cb_date.currentText()
-        if not qid:
+        if not qid or self._loaded_scope != scope:
             QtWidgets.QMessageBox.warning(self, "提示", "请先选择日期")
             return
         persons = self.spin_persons.value()
-        self.mw.cfg["persons"] = persons   # 记住本次选择，监控下单时使用
-        added = 0
+        self.mw.cfg["persons"] = persons
+        targets = active_targets(self.mw.cfg)
+        changed = False
         for cb in self._slot_checks:
             if cb.isChecked():
                 gid = cb.property("gid")
-                exists = any(
-                    t["queue_id"] == qid and t["group_id"] == gid
-                    for t in self.mw.cfg["targets"]
+                existing = next(
+                    (t for t in targets if t["queue_id"] == qid and t["group_id"] == gid),
+                    None,
                 )
-                if not exists:
+                if existing is None:
                     self.mw.cfg["targets"].append({
                         "date": date, "time": cb.text().split("（")[0],
+                        "venue_id": scope[0], "booth_id": scope[1],
                         "queue_id": qid, "group_id": gid,
                         "persons": persons,
                     })
-                    added += 1
+                else:
+                    existing["persons"] = persons
+                changed = True
                 cb.setChecked(False)
-        if added:
+        if changed:
             save_config(self.mw.cfg)
             self.mw.update_nav()
         self.refresh_table()
 
     def refresh_table(self):
-        targets = self.mw.cfg["targets"]
+        targets = active_targets(self.mw.cfg)
         self.table.setRowCount(len(targets))
         for i, t in enumerate(targets):
             self.table.setItem(i, 0, QtWidgets.QTableWidgetItem(str(i + 1)))
             self.table.setItem(i, 1, QtWidgets.QTableWidgetItem(t["date"]))
             self.table.setItem(i, 2, QtWidgets.QTableWidgetItem(t["time"]))
-            p_item = QtWidgets.QTableWidgetItem(f"{t.get('persons', 1)}人")
+            p_item = QtWidgets.QTableWidgetItem(f"{target_persons(t)}人")
             p_item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
             self.table.setItem(i, 3, p_item)
             item = QtWidgets.QTableWidgetItem("—")
@@ -1045,7 +1249,7 @@ class TargetPage(QtWidgets.QWidget):
 
     def refresh_status(self):
         """手动刷新列表中所有目标的当前状态"""
-        targets = self.mw.cfg["targets"]
+        targets = active_targets(self.mw.cfg)
         queue_map = {}
         for t in targets:
             queue_map.setdefault(t["queue_id"], []).append(t)
@@ -1067,22 +1271,23 @@ class TargetPage(QtWidgets.QWidget):
 
     def move(self, delta):
         row = self.table.currentRow()
-        if row < 0:
-            return
+        targets = active_targets(self.mw.cfg)
         new = row + delta
-        if new < 0 or new >= len(self.mw.cfg["targets"]):
+        if not 0 <= row < len(targets) or not 0 <= new < len(targets):
             return
         ts = self.mw.cfg["targets"]
-        ts[row], ts[new] = ts[new], ts[row]
+        first, second = ts.index(targets[row]), ts.index(targets[new])
+        ts[first], ts[second] = ts[second], ts[first]
         save_config(self.mw.cfg)
         self.refresh_table()
         self.table.setCurrentCell(new, 0)
 
     def do_del(self):
         row = self.table.currentRow()
-        if row < 0:
+        targets = active_targets(self.mw.cfg)
+        if not 0 <= row < len(targets):
             return
-        self.mw.cfg["targets"].pop(row)
+        self.mw.cfg["targets"].remove(targets[row])
         save_config(self.mw.cfg)
         self.mw.update_nav()
         self.refresh_table()
@@ -1154,8 +1359,8 @@ class MonitorPage(QtWidgets.QWidget):
         lab_in = QtWidgets.QLabel("轮询间隔")
         rowi.addWidget(lab_in)
         self.slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self.slider.setRange(3, 30)
-        self.slider.setValue(self.mw.cfg.get("interval", 5))
+        self.slider.setRange(1, 30)
+        self.slider.setValue(self.mw.cfg.get("interval", 3))
         self.slider.setFixedWidth(180)
         self.lab_interval = QtWidgets.QLabel(f"{self.slider.value()} 秒")
         self.lab_interval.setMinimumWidth(42)
@@ -1264,7 +1469,7 @@ class MonitorPage(QtWidgets.QWidget):
             self.lab_sub.setText(f"第 {self.rounds} 轮 · 已运行 {m} 分 {s} 秒")
 
     def refresh_targets_table(self):
-        targets = self.mw.cfg["targets"]
+        targets = active_targets(self.mw.cfg)
         self.table.setRowCount(len(targets))
         for i, t in enumerate(targets):
             self.table.setItem(
@@ -1273,7 +1478,7 @@ class MonitorPage(QtWidgets.QWidget):
             self.table.setItem(i, 1, QtWidgets.QTableWidgetItem("⏳"))
 
     def apply_states(self, states):
-        targets = self.mw.cfg["targets"]
+        targets = active_targets(self.mw.cfg)
         self.table.setRowCount(len(targets))
         for i, t in enumerate(targets):
             self.table.setItem(
@@ -1311,6 +1516,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setMinimumSize(1020, 700)
 
         self.cfg = load_config()
+        # 保留用户已输入的激活码：切换到不提供该格式的渠道时只置为未激活，
+        # 不清空原文，否则用户装错版本再装回来就要重新找卖家要码。
+        self.license_stale = False
+        if self.cfg.get("license_key"):
+            try:
+                self.cfg["license_type"], _ = verify(self.cfg["license_key"])
+            except LicenseError:
+                self.cfg["activated"] = False
+                self.license_stale = True
         self.api = WeverseAPI(
             token_cache_path=os.path.join(data_dir(), ".token_cache.json")
         )
@@ -1499,12 +1713,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
         def download_clicked():
             if dialog.clickedButton() == download:
-                QtCore.QTimer.singleShot(0, lambda: self.download_update(update, network))
+                QtCore.QTimer.singleShot(0, lambda: self.download_update(update))
 
         dialog.finished.connect(download_clicked)
         dialog.open()
 
-    def download_update(self, update, network):
+    def download_update(self, update):
         if self.quitting:
             return
         if self.update_download:
@@ -1523,6 +1737,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if not path.lower().endswith(suffix.lower()):
             QtWidgets.QMessageBox.warning(self, "下载最新版", f"文件名需要以 {suffix} 结尾。")
             return
+        # GitHub 的版本接口和文件 CDN 可能经由不同的网络路径。
+        self._download_update_file(update, path, self.update_network, self.update_direct_network)
+
+    def _download_update_file(self, update, path, network, fallback=None):
         output = QtCore.QSaveFile(path)
         if not output.open(QtCore.QIODevice.OpenModeFlag.WriteOnly):
             QtWidgets.QMessageBox.warning(self, "下载最新版", output.errorString())
@@ -1535,38 +1753,47 @@ class MainWindow(QtWidgets.QMainWindow):
         progress.setValue(0)
         self.update_download = progress
 
-        request = QtNetwork.QNetworkRequest(QtCore.QUrl(update.url))
-        request.setTransferTimeout(20000)
-        request.setAttribute(
-            QtNetwork.QNetworkRequest.Attribute.RedirectPolicyAttribute,
-            QtNetwork.QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy,
-        )
-        reply = network.get(request)
         written = 0
         write_error = ""
+        reply = None
+        status_attr = QtNetwork.QNetworkRequest.Attribute.HttpStatusCodeAttribute
 
-        def write_chunk():
+        def write_chunk(current):
             nonlocal written, write_error
-            if write_error or progress.wasCanceled():
+            if write_error or progress.wasCanceled() or current.attribute(status_attr) != 200:
                 return
-            data = reply.readAll()
+            data = current.readAll()
             if data.size() > update.size - written:
                 write_error = "收到的文件大小与发布信息不符。"
             elif output.write(data) != data.size():
                 write_error = output.errorString()
             else:
                 written += data.size()
-            if write_error and reply.isRunning():
-                reply.abort()
+            if write_error and current.isRunning():
+                current.abort()
 
-        def finish():
-            if not progress.wasCanceled() and reply.error() == QtNetwork.QNetworkReply.NetworkError.NoError:
-                write_chunk()
-            status = reply.attribute(QtNetwork.QNetworkRequest.Attribute.HttpStatusCodeAttribute)
-            if progress.wasCanceled() or self.quitting:
+        def finish(current, remaining_redirects):
+            status = current.attribute(status_attr)
+            success = current.error() == QtNetwork.QNetworkReply.NetworkError.NoError
+            canceled = progress.wasCanceled() or self.quitting
+            if not canceled and success and status in (301, 302, 303, 307, 308):
+                target = current.attribute(QtNetwork.QNetworkRequest.Attribute.RedirectionTargetAttribute)
+                if target is not None and remaining_redirects:
+                    target = current.url().resolved(target)
+                    host = target.host().lower()
+                    if target.scheme() == "https" and not target.userInfo() and (
+                        host == "github.com" or host.endswith(".githubusercontent.com")
+                    ):
+                        current.deleteLater()
+                        request_file(target, remaining_redirects - 1)
+                        return
+            if not canceled and success:
+                write_chunk(current)
+            retry = not canceled and not write_error and (not success or status != 200) and fallback
+            if canceled:
                 output.cancelWriting()
                 message = None
-            elif write_error or reply.error() != QtNetwork.QNetworkReply.NetworkError.NoError or status != 200:
+            elif write_error or not success or status != 200:
                 output.cancelWriting()
                 message = write_error or "下载失败，请检查网络后重试。"
             elif written != update.size:
@@ -1580,7 +1807,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.update_download = None
             progress.hide()
             progress.deleteLater()
-            reply.deleteLater()
+            current.deleteLater()
+            if retry:
+                self._download_update_file(update, path, fallback)
+                return
             if message:
                 QtWidgets.QMessageBox.warning(self, "下载最新版", message)
             elif message == "":
@@ -1588,13 +1818,27 @@ class MainWindow(QtWidgets.QMainWindow):
                     self, "下载完成", f"已保存至：\n{path}\n\n退出当前版本后，可打开文件安装。"
                 )
 
-        progress.canceled.connect(reply.abort)
-        reply.readyRead.connect(write_chunk)
-        reply.downloadProgress.connect(
-            lambda received, _: progress.setValue(min(100, received * 100 // update.size))
-        )
-        reply.finished.connect(finish)
+        def request_file(url, remaining_redirects):
+            nonlocal reply
+            request = QtNetwork.QNetworkRequest(url)
+            request.setTransferTimeout(20000)
+            request.setRawHeader(b"User-Agent", f"WeverseGrabber/{APP_VERSION}".encode("ascii"))
+            request.setAttribute(QtNetwork.QNetworkRequest.Attribute.Http2AllowedAttribute, False)
+            request.setAttribute(
+                QtNetwork.QNetworkRequest.Attribute.RedirectPolicyAttribute,
+                QtNetwork.QNetworkRequest.RedirectPolicy.ManualRedirectPolicy,
+            )
+            current = reply = network.get(request)
+            current.readyRead.connect(lambda: write_chunk(current))
+            current.downloadProgress.connect(
+                lambda received, _: progress.setValue(min(100, received * 100 // update.size))
+                if current.attribute(status_attr) == 200 else None
+            )
+            current.finished.connect(lambda: finish(current, remaining_redirects))
+
+        progress.canceled.connect(lambda: reply.abort() if reply and reply.isRunning() else None)
         progress.show()
+        request_file(QtCore.QUrl(update.url), 5)
 
     def _keepalive_tick(self):
         """登录态保活：access token 丢失或剩 48h 内时自动续期（静默，失败不打扰）"""
@@ -1646,7 +1890,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.cfg["activated"],
             bool(self.cfg.get("venue_id") and self.cfg.get("booth_id")),
             self.login_valid,
-            len(self.cfg.get("targets", [])) > 0,
+            bool(active_targets(self.cfg)),
             False,
         ]
         for i, b in enumerate(self.nav_btns):
@@ -1680,7 +1924,7 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             self.goto(1)
             return
-        targets = list(self.cfg.get("targets", []))
+        targets = active_targets(self.cfg)
         if not targets:
             QtWidgets.QMessageBox.warning(
                 self, "请先添加目标", "请先在「④ 目标配置」添加要抢的日期和时段"
@@ -1689,6 +1933,12 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         auto = self.cfg.get("auto_reserve", True) and self.cfg["activated"]
+        if auto and self.page_login.ed_cookie.toPlainText().strip():
+            QtWidgets.QMessageBox.warning(
+                self, "请先验证账号", "登录页还有未验证的 Cookie，请测试登录或清空输入框。"
+            )
+            self.goto(2)
+            return
         if self.cfg.get("auto_reserve", True) and not self.cfg["activated"]:
             QtWidgets.QMessageBox.warning(
                 self, "未激活", "当前为试用模式，只能监控提醒，不会自动下单。\n"
@@ -1709,6 +1959,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.goto(2)
                 return
 
+        email = self.page_login.save_notice_email() if auto else ""
         self.cfg["interval"] = self.page_monitor.slider.value()
         save_config(self.cfg)
 
@@ -1717,8 +1968,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.cfg["interval"], auto,
             self.cfg.get("strategy", "stop_first") == "stop_first"
             or self.cfg.get("license_type") == "single",
-            self.cfg.get("email", ""),
-            int(self.cfg.get("persons", 1) or 1),
+            email=email,
+            license_key=self.cfg.get("license_key", ""),
+            license_type=self.cfg.get("license_type", ""),
         )
         self.monitor_outcome = None
         self._start_worker()
@@ -1737,6 +1989,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _start_worker(self):
         self.worker.log.connect(self.mlog)
+        self.worker.license_failed.connect(self.on_license_failed)
         self.worker.states.connect(self.page_monitor.apply_states)
         self.worker.found.connect(self.on_found)
         self.worker.reserved.connect(self.on_reserved)
@@ -1745,6 +1998,7 @@ class MainWindow(QtWidgets.QMainWindow):
             lambda n: setattr(self.page_monitor, "rounds", n)
         )
         self.worker.uncertain.connect(self.on_uncertain)
+        self.worker.preflight_failed.connect(self.on_preflight_failed)
         self.worker.finished.connect(self.on_worker_finished)
         for button in self.nav_btns[:-1]:
             button.setEnabled(False)
@@ -1788,7 +2042,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def manual_round(self):
         if self.worker or self.quitting:
             return
-        targets = list(self.cfg.get("targets", []))
+        targets = active_targets(self.cfg)
         if not targets:
             QtWidgets.QMessageBox.warning(self, "提示", "请先添加目标")
             return
@@ -1811,6 +2065,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---------- 事件回调 ----------
 
+    def on_license_failed(self, message):
+        self.monitor_outcome = ("⚠️ 授权未通过", message)
+        self.mlog(message)
+        self.tray.showMessage("授权未通过", message, QtWidgets.QSystemTrayIcon.MessageIcon.Warning, 10000)
+
     def on_found(self, t):
         msg = f"发现空位：{t['date']} {t['time']}"
         self.mlog(f"🟢 {msg}")
@@ -1832,9 +2091,11 @@ class MainWindow(QtWidgets.QMainWindow):
         # 一次性版：抢成功一次后授权用完
         extra = ""
         if self.cfg.get("license_type") == "single":
+            if AUTH_KIND == "legacy" and self.cfg.get("license_key"):
+                used_keys = self.cfg.setdefault("used_single_keys", [])
+                if self.cfg["license_key"] not in used_keys:
+                    used_keys.append(self.cfg["license_key"])
             self.cfg["activated"] = False
-            if self.cfg.get("license_key"):
-                self.cfg.setdefault("used_single_keys", []).append(self.cfg["license_key"])
             self.cfg["license_key"] = ""
             extra = ("\n\nⓘ 本次为一次性授权，已随本次抢成功消耗完毕。\n"
                      "如之后还需自动下单，请联系卖家获取新激活码。")
@@ -1843,7 +2104,8 @@ class MainWindow(QtWidgets.QMainWindow):
         # 从目标列表移除已抢到的
         self.cfg["targets"] = [
             x for x in self.cfg["targets"]
-            if not (x["queue_id"] == t["queue_id"] and x["group_id"] == t["group_id"])
+            if not (booth_scope(x) == booth_scope(t) and x["queue_id"] == t["queue_id"]
+                    and x["group_id"] == t["group_id"])
         ]
         save_config(self.cfg)
         self.page_activation.refresh()
@@ -1865,6 +2127,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tray.showMessage("下单失败", f"{t['date']} {t['time']}\n{err[:80]}",
                               QtWidgets.QSystemTrayIcon.MessageIcon.Warning, 5000)
 
+    def on_preflight_failed(self, message):
+        self.monitor_outcome = ("无法开始自动预约", message)
+        self.mlog(message)
+
 
 # ============================================================
 # 入口
@@ -1875,6 +2141,17 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(QSS)
     app.setApplicationName(APP_NAME)
+
+    if PACKAGE_CHECK_DIR:
+        from package_check import verify_package
+        verify_package(os.path.join(data_dir(), "license-usage.sqlite3"))
+        verify_config_isolation()
+        window = MainWindow()
+        window.show()
+        if not window.isVisible():
+            raise RuntimeError("应用主窗口未打开")
+        QtCore.QTimer.singleShot(300, app.quit)
+        sys.exit(app.exec())
 
     cfg = load_config()
     smoke = "--smoke" in sys.argv

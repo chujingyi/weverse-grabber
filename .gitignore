@@ -21,3 +21,9 @@ assets/app.iconset/
 # macOS
 .DS_Store
 .instance.lock
+
+# Online authorization database
+*.sqlite3
+*.sqlite3-*
+# Temporary source and build products for local channel packaging
+/.temp/stage-*/

@@ -2,103 +2,156 @@ name: build-release
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      legacy_version:
+        description: "旧码版版本号，例如 0.4.3。手动运行只构建。"
+        type: string
+        required: true
+      bound_version:
+        description: "绑机版版本号，例如 0.5.0。两版使用同一提交。"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
 
 jobs:
-  build:
-    permissions:
-      contents: read
-    strategy:
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.route.outputs.version }}
+      channel: ${{ steps.route.outputs.channel }}
+      publish: ${{ steps.route.outputs.publish }}
+      matrix: ${{ steps.route.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: 核对发布版本
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: python -c 'import os, sys; from release_info import APP_VERSION; sys.exit(0 if os.environ["GITHUB_REF_NAME"] == f"v{APP_VERSION}" else f"发布标签应为 v{APP_VERSION}")'
-
-      - name: 安装依赖
+      - name: 根据版本确定授权渠道和发行仓库
+        id: route
+        env:
+          LEGACY_VERSION: ${{ inputs.legacy_version }}
+          BOUND_VERSION: ${{ inputs.bound_version }}
         run: |
-          pip install pyinstaller requests pillow PySide6_Essentials
+          python - <<'PY'
+          import json
+          import os
+          from release_info import release_route
 
+          tagged = os.environ["GITHUB_EVENT_NAME"] == "push"
+          repository = os.environ["GITHUB_REPOSITORY"]
+          if tagged:
+              version, channel, publish = release_route(
+                  os.environ["GITHUB_REF_NAME"], tagged=True, repository=repository
+              )
+              editions = [(version, channel)]
+          else:
+              version, channel, publish = "", "", False
+              editions = []
+              for expected in ("legacy", "bound"):
+                  requested = os.environ[f"{expected.upper()}_VERSION"]
+                  number, actual, _ = release_route(requested, tagged=False, repository=repository)
+                  if actual != expected:
+                      raise SystemExit(f"版本 {number} 不属于 {expected} 渠道")
+                  editions.append((number, actual))
+          matrix = {"include": [
+              {"version": number, "channel": edition, "os": runner}
+              for number, edition in editions
+              for runner in ("macos-latest", "windows-latest")
+          ]}
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"version={version}", file=output)
+              print(f"channel={channel}", file=output)
+              print(f"publish={str(publish).lower()}", file=output)
+              print(f"matrix={json.dumps(matrix)}", file=output)
+          if tagged and not publish:
+              print("此仓库不是该渠道的发行仓库，仅生成安装包。")
+          PY
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: "3.12"
+      - name: 安装 Windows 依赖
+        if: runner.os == 'Windows'
+        run: python -m pip install pyinstaller requests pillow PySide6_Essentials cryptography
+      - name: 安装 Mac 双架构依赖
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          installer="$RUNNER_TEMP/python-universal2.pkg"
+          curl --fail --silent --show-error --location \
+            https://www.python.org/ftp/python/3.12.10/python-3.12.10-macos11.pkg -o "$installer"
+          pkgutil --check-signature "$installer" | grep -F 'Developer ID Installer: Python Software Foundation'
+          sudo installer -pkg "$installer" -target /
+          universal_python=/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12
+          archs="$(lipo -archs "$universal_python")"
+          [[ "$archs" == *arm64* && "$archs" == *x86_64* ]]
+          "$universal_python" -m venv "$RUNNER_TEMP/weverse-mac"
+          mac_python="$RUNNER_TEMP/weverse-mac/bin/python"
+          "$mac_python" -m pip install --no-binary charset-normalizer pyinstaller requests pillow \
+            PySide6_Essentials==6.7.3 cryptography==46.0.7 cffi==2.1.1
+          "$mac_python" prepare_mac_build.py "$RUNNER_TEMP/weverse-mac-overlay"
+          echo "$RUNNER_TEMP/weverse-mac/bin" >> "$GITHUB_PATH"
+          echo "PYTHONPATH=$RUNNER_TEMP/weverse-mac-overlay" >> "$GITHUB_ENV"
+      - name: 测试授权和发行规则
+        run: python -m unittest discover -s tests -v
       - name: 生成图标
         run: python make_icon.py
-
-      - name: 打包 (macOS)
-        if: runner.os == 'macOS'
+      - name: 打包并验证当前渠道
         shell: bash
-        run: |
-          pyinstaller --name "Weverse抢号助手" --onedir --windowed --noconfirm --clean \
-            --icon assets/app.icns \
-            --exclude-module PySide6_WebEngine --exclude-module tkinter app.py
-          hdiutil create -volname "Weverse抢号助手" \
-            -srcfolder "dist/Weverse抢号助手.app" -ov -format UDZO \
-            "dist/Weverse抢号助手-mac.dmg"
-
-      - name: 打包 (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          pyinstaller --name "Weverse抢号助手" --onefile --windowed --noconfirm --clean \
-            --icon assets/app.ico \
-            --exclude-module PySide6_WebEngine --exclude-module tkinter app.py
-
-      - name: 验证 Windows 可执行文件能启动
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $app = Start-Process -FilePath "dist/Weverse抢号助手.exe" -ArgumentList "--smoke" -PassThru
-          if (-not $app.WaitForExit(60000)) {
-            $app.Kill()
-            throw "应用未在 60 秒内完成启动检查"
-          }
-          if ($app.ExitCode -ne 0) { throw "启动检查失败：退出码 $($app.ExitCode)" }
-
-      - name: 上传构建产物 (macOS)
-        if: runner.os == 'macOS'
-        uses: actions/upload-artifact@v4
+        env:
+          CHANNEL: ${{ matrix.channel }}
+          VERSION: ${{ matrix.version }}
+        run: python build_channels.py --channel "$CHANNEL" --version "$VERSION" --out release-files --verify
+      - uses: actions/upload-artifact@v4
         with:
-          name: weverse-grabber-mac
-          path: dist/*.dmg
-
-      - name: 上传构建产物 (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
-        with:
-          name: weverse-grabber-windows
-          path: dist/*.exe
+          name: weverse-${{ matrix.channel }}-${{ matrix.os }}
+          path: release-files/*
+          if-no-files-found: error
 
   publish:
-    if: github.ref_type == 'tag'
-    needs: build
+    needs: [prepare, build]
+    if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: weverse-grabber-*
+          pattern: weverse-${{ needs.prepare.outputs.channel }}-*
           path: release-files
           merge-multiple: true
-
-      - name: 发布 Release
+      - name: 确认两平台产物均属于当前渠道
+        shell: bash
+        env:
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          test -s "release-files/WeverseGrabber-v${VERSION}-mac-${CHANNEL}.dmg"
+          test -s "release-files/WeverseGrabber-v${VERSION}-win-${CHANNEL}.exe"
+      - name: 上传发行草稿
         uses: softprops/action-gh-release@v2
         with:
           draft: true
           fail_on_unmatched_files: true
           files: |
-            release-files/*.dmg
-            release-files/*.exe
-
+            release-files/*-mac-${{ needs.prepare.outputs.channel }}.dmg
+            release-files/*-win-${{ needs.prepare.outputs.channel }}.exe
       - name: 两个平台的安装包上传后正式发布
         env:
           GH_TOKEN: ${{ github.token }}
